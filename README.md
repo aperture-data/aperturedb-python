@@ -48,6 +48,21 @@ To install just the base client without optional deep learning extras:
 pip install aperturedb
 ```
 
+CI builds can install the promoted wheel from Docker Hub with ORAS. SDK main
+publishes the versioned artifact first (for example, `1.0.3`). That tag is
+available as soon as the SDK release completes. Infra assigns `latest` to the
+wheel and publishes it to PyPI when the component reaches main.
+
+After the first wheel promotion, Dockerfiles that used
+`FROM aperturedata/aperturedb-python:latest` need a Python base image. Pull the
+wheel with ORAS and install it into that environment.
+
+```bash
+wheel_dir=$(mktemp -d)
+oras pull registry-1.docker.io/aperturedata/aperturedb-python:latest -o "$wheel_dir"
+python -m pip install "$wheel_dir"/aperturedb-*-py3-none-any.whl
+```
+
 ## Authentication and shared sessions
 
 The SDK signs in when you first run a query and renews the session as needed.
@@ -111,16 +126,20 @@ CA_CERT      = 'aperturedb/local/ca/ca.crt'
 
 ### Executing Tests
 
-To run the entire test suite, export the necessary credentials and execute the test runner script:
+Run the release integration suite from the repository root with a test image
+built from the current checkout.
 
 ```bash
-export GCP_SERVICE_ACCOUNT_KEY=<content of a GCP SERVICE ACCOUNT JSON file>
-bash run_test.sh
+RUNNER_NAME=sdk_local ./test/run_compatibility_container.sh
 ```
 
-To run a specific test file natively via `pytest`:
+The suite exercises native TLS and HTTPS on one server. Build instructions are
+in the [testing guide](robots.md).
+
+To run a specific test file against the local stack, use the test directory.
 
 ```bash
+cd test
 PROJECT=aperturedata KAGGLE_username=ci KAGGLE_key=dummy coverage run -m pytest test_Session.py -v -s --log-cli-level=DEBUG
 ```
 
