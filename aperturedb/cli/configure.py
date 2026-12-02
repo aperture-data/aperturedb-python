@@ -85,7 +85,8 @@ def get_configurations(file: str):
                 use_rest=config["use_rest"],
                 use_ssl=config["use_ssl"],
                 ca_cert=config.get("ca_cert", None),
-                verify_hostname=config.get("verify_hostname", True))
+                verify_hostname=config.get("verify_hostname", True),
+                token_lifetime=config.get("token_lifetime"))
             if "user_keys" in config:
                 configs[c].set_user_keys(config["user_keys"])
     active = configurations.get("active")

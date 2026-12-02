@@ -7,6 +7,8 @@ from uuid import uuid4
 
 import pytest
 
+from aperturedb.Connector import UnauthenticatedException
+
 
 def execute(client, command, **arguments):
     response, _ = client.query([{command: arguments}])
@@ -61,25 +63,25 @@ def test_role_change_applies_to_existing_connection(db, user):
     execute(client, "AddEntity", **{"class": name})
 
 
-def test_personal_token_recovers_then_stops_after_revocation(db, user):
+def test_configured_token_stops_after_user_change(db, user):
+    # A signed token cannot be passed to Authenticate, so once the server
+    # rejects a configured token the SDK cannot replace it.
+    if db.hello_version == 1:
+        pytest.skip("Signed tokens require ApertureDB 1.0")
     _, name, _ = user
-    token = execute(db, "GenerateToken")["token"]
-    execute(db, "UpdateUser", username=name, add_tokens=[token])
+    token = execute(db, "Authenticate", username=name,
+                    password="SdkSessionPassword1!")["token"]
     client = type(db)(config=replace(
         db.config, username=None, password="", token=token))
     try:
         execute(client, "AddEntity", **{"class": name})
-        old = client.shared_data.session
         execute(db, "UpdateUser", username=name, email="token@example.test")
-        execute(client, "AddEntity", **{"class": name})
-        assert client.shared_data.session is not old
-        execute(db, "UpdateUser", username=name, remove_tokens=[token[:13]])
-        with pytest.raises(Exception):
+        with pytest.raises(UnauthenticatedException):
             client.query([{"AddEntity": {"class": name}}])
-        assert client.shared_data.session is None
+        assert client.shared_data.session.session_token == token
         result = execute(db, "FindEntity", with_class=name,
                          results={"count": True})
-        assert result["count"] == 3
+        assert result["count"] == 2
     finally:
         client.close()
 
@@ -123,7 +125,9 @@ def test_concurrent_clones_reauthenticate_once(db, user, monkeypatch):
             futures = [pool.submit(write, clone) for clone in clients]
             for future in futures:
                 future.result(timeout=20)
-        assert calls == ["RefreshToken", "Authenticate"]
+        # 0.20 tries the refresh token first; 1.0 signed tokens have none.
+        assert calls == (["RefreshToken", "Authenticate"]
+                         if db.hello_version == 1 else ["Authenticate"])
         result = execute(db, "FindEntity", with_class=name,
                          results={"count": True})
         assert result["count"] == 1 + len(clients)

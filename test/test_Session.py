@@ -2,6 +2,7 @@ import socket
 import time
 import logging
 import ssl
+from dataclasses import replace
 import pytest
 import dbinfo
 
@@ -43,6 +44,30 @@ class TestSession():
         logger.debug("Valid : {0}".format(
             db.shared_data.session.valid()))
         assert db.shared_data.session.valid() == True
+
+    def test_token_lifetime(self, db: Connector):
+        """
+        1.0 issues signed tokens for the requested lifetime and the SDK logs in
+        again before they expire. 0.20 has no token lifetime.
+        """
+        client = type(db)(config=replace(db.config, token_lifetime=60))
+        query = [{"GetStatus": {}}]
+        try:
+            if client.hello_version == 1:
+                with pytest.raises(ValueError, match="requires ApertureDB 1.0.0"):
+                    client.query(query)
+                return
+            response, _ = client.query(query)
+            assert response[0]["GetStatus"]["status"] == 0
+            first = client.shared_data.session
+            assert first.signed and first.session_token_ttl == 60
+            # 5 s left, inside the renewal margin.
+            first.session_started -= 55
+            response, _ = client.query(query)
+            assert response[0]["GetStatus"]["status"] == 0
+            assert client.shared_data.session is not first
+        finally:
+            client.close()
 
     @pytest.mark.tcp
     def test_SSL_error_on_query(self, monkeypatch):
@@ -224,10 +249,14 @@ class TestSession():
         # simulate session invalidation
         original_query = db._query
         enable_mock = True
+        rejection = {"info": "Not Authenticated!", "status": -1} \
+            if db.hello_version == 1 else \
+            {"code": "token_expired", "info": "Token expired", "status": -1}
 
         def mock_refresher(query, blobs=[], try_resume=True):
-            # when enabled, the mock will return a status -1 for the RefreshToken
-            # and a schema query will be used to get not authenticated.
+            # When enabled, the schema query is rejected as unauthenticated
+            # (an expired token on 1.0), and 0.20 refresh fails, so the SDK
+            # must log in again and retry.
             nonlocal enable_mock
             print(f"{query=}")
             r, b = original_query(query, blobs, try_resume)
@@ -235,7 +264,7 @@ class TestSession():
                 if "RefreshToken" in query[0]:
                     r[0]["RefreshToken"]["status"] = -1
                 if "GetSchema" in query[0]:
-                    r = {"info": "Not Authenticated!", "status": -1}
+                    r = rejection
                 if "Authenticate" in query[0]:
                     enable_mock = False
             print(f"{r=}")
@@ -245,11 +274,10 @@ class TestSession():
             "_query",
             mock_refresher)
 
-        # Ensure a session validation error
-        db.shared_data.session.session_token_ttl = 0
         resp, blobs = db.query([{'GetSchema': {}}], [])
         print(f"{resp=}")
         assert enable_mock == False, "Authentication query was not invoked"
+        assert resp[0]["GetSchema"]["status"] == 0
 
     def test_connect_at_construction(self, monkeypatch):
         # We want to test that connect() is called when connect=True.

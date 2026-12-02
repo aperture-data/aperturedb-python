@@ -18,6 +18,7 @@ REQUIRED_TESTS = {
 }
 TEST_FILES = [
     "test_Configuration.py", "test_Connector.py", "test_SessionRecovery.py",
+    "test_SignedTokens.py",
     "test_DaskSessions.py", "test_SessionSecurity.py", "test_UserConvenience.py",
     "test_Constraints.py", "test_Operations.py", "test_Sort.py",
     "test_ConnectionPool.py", "test_QueryTransport.py", "test_ServerCompatibility.py",

@@ -85,6 +85,8 @@ class ConnectorRest(Connector):
         token (str): Token to use while connecting to the database.
         use_ssl (bool): Use SSL to encrypt communication with the database.
         key (str): Aperture Key, configuration as a deflated compressed string
+        token_lifetime (int): Seconds each token from a password login stays
+            valid; see `Connector`.
     """
 
     def __init__(self, host="localhost", port=None,
@@ -92,7 +94,8 @@ class ConnectorRest(Connector):
                  use_ssl=True, ca_cert=None, verify_hostname=True, shared_data=None,
                  config: Optional[Configuration] = None,
                  key: Optional[str] = None,
-                 authenticate: bool = True):
+                 authenticate: bool = True,
+                 token_lifetime: Optional[int] = None):
         self.use_keepalive = False
         super().__init__(
             host=host,
@@ -106,7 +109,8 @@ class ConnectorRest(Connector):
             shared_data=shared_data,
             authenticate=authenticate,
             config=config,
-            key=key)
+            key=key,
+            token_lifetime=token_lifetime)
 
         # Resolve HTTP defaults after key/config precedence has been applied.
         if self.port is None:

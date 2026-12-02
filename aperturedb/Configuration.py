@@ -7,6 +7,8 @@ from base64 import b64encode, b64decode
 APERTUREDB_CLOUD = ".cloud.aperturedata.io"
 APERTUREDB_KEY_VERSION = 2
 APERTUREDB_OLD_KEY_VERSION = 1
+# Keys store tokens without their prefix; this flag records which one to add back.
+FLAG_SIGNED_TOKEN = 16
 FLAG_VERIFY_HOSTNAME = 8
 FLAG_USE_COMPRESSED_HOST = 4
 FLAG_USE_REST = 2
@@ -14,6 +16,8 @@ FLAG_USE_SSL = 1
 DEFAULT_HTTP_PORT = 80
 DEFAULT_HTTPS_PORT = 443
 DEFAULT_TCP_PORT = 55555
+PERSONAL_TOKEN_PREFIX = "adbp_"
+SIGNED_TOKEN_PREFIX = "adbs_"
 
 
 @dataclass(repr=False)
@@ -37,6 +41,9 @@ class Configuration:
     user_keys: dict = None
     ca_cert: str = None
     verify_hostname: bool = True
+    # Seconds each token from a password login stays valid (ApertureDB 1.0+).
+    # Not stored in keys.
+    token_lifetime: int = None
 
     def __ssl_mode(self) -> str:
         if not self.use_ssl:
@@ -111,8 +118,13 @@ class Configuration:
             use_rest: bool, use_ssl: bool, ca_cert: str = None,
             username: str = None, password: str = None, verify_hostname: bool = True) -> None:
         compressed = False
-        if token_string is not None and token_string.startswith("adbp_"):
-            token_string = token_string[5:]
+        signed_token = False
+        if token_string is not None:
+            if token_string.startswith(SIGNED_TOKEN_PREFIX):
+                signed_token = True
+                token_string = token_string[len(SIGNED_TOKEN_PREFIX):]
+            elif token_string.startswith(PERSONAL_TOKEN_PREFIX):
+                token_string = token_string[len(PERSONAL_TOKEN_PREFIX):]
 
         if host.endswith(APERTUREDB_CLOUD):
             host = host[:-1 * len(APERTUREDB_CLOUD)]
@@ -123,6 +135,8 @@ class Configuration:
 
         key_type = cls.config_to_key_type(
             compressed, use_rest, use_ssl, verify_hostname)
+        if signed_token:
+            key_type |= FLAG_SIGNED_TOKEN
         default_port = cls.config_default_port(use_rest, use_ssl)
         if port != default_port:
             host = f"{host}:{port}"
@@ -164,7 +178,9 @@ class Configuration:
             list_offset = 3
         token = username = password = None
         if len(as_list) == list_offset + 1:
-            token = "adbp_" + as_list[list_offset]
+            prefix = SIGNED_TOKEN_PREFIX if as_list[1] & FLAG_SIGNED_TOKEN \
+                else PERSONAL_TOKEN_PREFIX
+            token = prefix + as_list[list_offset]
         elif len(as_list) == list_offset + 2:
             username, password = as_list[list_offset:]
         else:

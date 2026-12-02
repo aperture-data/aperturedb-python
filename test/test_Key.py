@@ -1,6 +1,8 @@
+import json
 import logging
+from base64 import b64decode
 
-from aperturedb.Configuration import Configuration
+from aperturedb.Configuration import Configuration, FLAG_SIGNED_TOKEN
 
 logger = logging.getLogger(__name__)
 
@@ -79,3 +81,26 @@ class TestApertureDBKey():
                 assert config.username == data[3] and config.password == data[4]
 
             assert(config.host == host)
+
+    def test_token_prefixes_round_trip(self):
+        for token, signed in (("adbs_signed.Token-1", True),
+                              ("adbp_YQZuVUWfZoAdZ2kQELxPyFzmd", False)):
+            config = Configuration("aperturedb.bigcorp.io", 1918, None, None,
+                                   "prefix test", use_rest=True, use_ssl=True,
+                                   token=token)
+            key = config.deflate()
+            stored = json.loads(b64decode(key))
+            # The prefix is not stored; the key type records which one it was.
+            assert stored[-1] == token[5:]
+            assert bool(stored[1] & FLAG_SIGNED_TOKEN) == signed
+            restored = Configuration.reinflate(key)
+            assert restored.token == token
+            assert (restored.host, restored.port, restored.use_rest,
+                    restored.use_ssl) == ("aperturedb.bigcorp.io", 1918, True, True)
+
+    def test_password_keys_never_set_the_signed_token_flag(self):
+        config = Configuration("localhost", 55555, "admin", "admin", "password",
+                               token_lifetime=3600)
+        stored = json.loads(b64decode(config.deflate()))
+        assert not stored[1] & FLAG_SIGNED_TOKEN
+        assert Configuration.reinflate(config.deflate()).token_lifetime is None

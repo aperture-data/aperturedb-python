@@ -9,6 +9,7 @@ import pytest
 
 from aperturedb.Connector import Connector, Session, UnauthorizedException
 from aperturedb.ConnectorRest import ConnectorRest
+from aperturedb._query_wire import LEGACY_HELLO_VERSION
 
 
 REJECTED = {"status": -1, "code": "unauthenticated",
@@ -32,8 +33,19 @@ def authenticated(command, token="new"):
     }}]
 
 
+def negotiated(monkeypatch, version):
+    """Make every connector, clones included, report this hello version."""
+
+    def connected(self, details=None):
+        self.connected = True
+        self._hello_version = version
+    monkeypatch.setattr(Connector, "_ensure_connection", connected)
+
+
 @pytest.fixture(params=[Connector, ConnectorRest], ids=["TCP", "REST"])
-def connector(request):
+def connector(request, monkeypatch):
+    # Refresh-token sessions are the ApertureDB 0.20 (hello v1) login.
+    negotiated(monkeypatch, LEGACY_HELLO_VERSION)
     client = request.param(user="alice", password="password", use_ssl=False)
     client.shared_data.session = session()
     client.authenticated = True

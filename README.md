@@ -67,9 +67,20 @@ python -m pip install "$wheel_dir"/aperturedb-*-py3-none-any.whl
 
 The SDK signs in when you first run a query and renews the session as needed.
 If the server rejects a session before running a query, the SDK renews it and
-retries that query once. When the refresh token is no longer accepted, it signs
-in again using the password or personal token configured on the connector.
-If those credentials are also rejected, the query raises an exception.
+retries that query once. If credentials are rejected, the query raises an
+exception.
+
+With ApertureDB 1.0, a password login returns a signed token. Set
+`token_lifetime` (seconds) on the connector or `Configuration` to choose how
+long each token stays valid; without it, tokens never expire. The SDK
+signs in again shortly before the token expires, and when the server reports
+`token_expired`. A token you configure yourself is sent with every query as is;
+when it expires, queries raise `UnauthenticatedException` and you need a new
+token. ApertureDB 0.20 rejects `token_lifetime`.
+
+With ApertureDB 0.20, the SDK renews sessions with their refresh token. When
+the refresh token is no longer accepted, it signs in again using the password
+or personal token configured on the connector.
 
 Use a separate `Connector` for each thread, created with `db.clone()`. Clones
 share a session, so concurrent requests reuse the same login and coordinate
