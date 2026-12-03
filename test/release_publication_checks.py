@@ -164,9 +164,9 @@ class PublicationControls(unittest.TestCase):
         self.git_case(False)
 
 
-class WorkflowsWheelLookupControls(unittest.TestCase):
-    target = "registry-1.docker.io/aperturedata/aperturedb-workflows:9.9.9"
-    wheel = "aperturedb_workflows-9.9.9-py3-none-any.whl"
+class WheelPublicationControls(unittest.TestCase):
+    """Publishing builds the committed sources and overwrites the version tag."""
+    repository = "registry-1.docker.io/aperturedata/"
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -177,32 +177,27 @@ class WorkflowsWheelLookupControls(unittest.TestCase):
         for package in (self.work / "aperturedb", runtime / "aperturedb_workflows"):
             package.mkdir(parents=True)
             (package / "__init__.py").write_text('__version__ = "9.9.9"\n')
-        shutil.copy(ROOT / "version.sh", self.work)
+        for name in ("publish.sh", "version.sh"):
+            shutil.copy(ROOT / name, self.work)
         shutil.copy(ROOT / "aperturedb-workflows/publish.sh", runtime)
         self.git("init", "-q")
         self.git("add", ".")
         self.git("commit", "-qm", "fixture")
         self.revision = self.git("rev-parse", "HEAD")
+        (self.work / "untracked").touch()
 
         self.tools = self.root / "bin"
         self.tools.mkdir()
+        # Only push is available: publishing never looks up the existing tag.
         (self.tools / "oras").write_text("""#!/bin/bash
 set -eu
-case "$1" in
-    manifest)
-        [[ "$2" == fetch && "$3" == "$TARGET" ]]
-        if [[ -n "$LOOKUP_ERROR" ]]; then echo "$LOOKUP_ERROR" >&2; exit 1; fi
-        cat "$STATE/manifest.json" ;;
-    push)
-        [[ "$2" == "$TARGET" && -f "$WHEEL" ]]
-        touch "$STATE/pushed" ;;
-    *) exit 2 ;;
-esac
+[[ "$1" == push ]] || exit 2
+printf '%s\\n' "$@" > "$STATE/pushed"
 """)
         (self.tools / "python3").write_text("""#!/bin/bash
 set -eu
-[[ "$1 $2 $3" == "-m pip wheel" ]]
-touch "$STATE/built" "$6/$WHEEL"
+[[ "$1 $2 $3" == "-m pip wheel" && ! -e "$7/untracked" ]]
+touch "$STATE/built" "$6/$(basename "$WHEEL")"
 """)
         for tool in self.tools.iterdir():
             tool.chmod(0o755)
@@ -213,46 +208,40 @@ touch "$STATE/built" "$6/$WHEEL"
                 "user.email=test@example.invalid", *args],
             cwd=self.work, text=True).strip()
 
-    def publish(self, error=""):
+    def publish(self, script, wheel):
         env = os.environ | {"PATH": str(self.tools) + os.pathsep + os.environ["PATH"],
-                            "STATE": str(self.root), "TARGET": self.target,
-                            "WHEEL": self.wheel, "LOOKUP_ERROR": error}
-        return subprocess.run(["bash", "aperturedb-workflows/publish.sh"], cwd=self.work,
+                            "STATE": str(self.root), "WHEEL": wheel}
+        return subprocess.run(["bash", script], cwd=self.work,
                               env=env, capture_output=True, text=True)
 
-    def test_first_publication_on_missing_target(self):
-        error = ('Error response from registry: failed to fetch the content of '
-                 f'"{self.target}": {self.target}: not found')
-        result = self.publish(error)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.root / "pushed").exists())
+    def assert_pushed(self, image, wheel):
+        arguments = (self.root / "pushed").read_text().splitlines()
+        self.assertEqual(arguments[1], self.repository + image + ":9.9.9")
+        self.assertIn(
+            "org.opencontainers.image.revision=" + self.revision, arguments)
+        self.assertIn("org.opencontainers.image.version=9.9.9", arguments)
+        self.assertEqual(arguments[-1], wheel + ":application/zip")
 
-    def test_lookup_failures_stop_before_build(self):
-        for error in ("unauthorized", "connection timed out", "503 Service Unavailable",
-                      "credential helper: not found"):
-            with self.subTest(error=error):
-                result = self.publish(error)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(error, result.stderr)
-                self.assertFalse((self.root / "built").exists())
-                self.assertFalse((self.root / "pushed").exists())
-
-    def test_existing_wheel_reused_only_for_unchanged_runtime(self):
-        manifest = {"artifactType": "application/vnd.aperturedata.python-wheel.v1",
-                    "annotations": {"org.opencontainers.image.version": "9.9.9",
-                                    "org.opencontainers.image.revision": self.revision},
-                    "layers": [{"mediaType": "application/zip",
-                                "annotations": {"org.opencontainers.image.title": self.wheel}}]}
-        (self.root / "manifest.json").write_text(json.dumps(manifest))
-        result = self.publish()
+    def test_sdk_wheel_overwrites_the_version(self):
+        wheel = "aperturedb-9.9.9-py3-none-any.whl"
+        result = self.publish("publish.sh", wheel)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Reusing", result.stdout)
-        (self.work / "aperturedb-workflows/new-file").touch()
-        self.git("add", ".")
-        self.git("commit", "-qm", "change runtime")
-        result = self.publish()
+        self.assert_pushed("aperturedb-python", wheel)
+
+    def test_workflows_wheel_overwrites_the_version(self):
+        wheel = "aperturedb_workflows-9.9.9-py3-none-any.whl"
+        result = self.publish("aperturedb-workflows/publish.sh", wheel)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_pushed("aperturedb-workflows", wheel)
+
+    def test_workflows_version_must_match_the_sdk(self):
+        (self.work / "aperturedb-workflows/aperturedb_workflows/__init__.py").write_text(
+            '__version__ = "9.9.8"\n')
+        self.git("commit", "-qam", "mismatch")
+        result = self.publish("aperturedb-workflows/publish.sh",
+                              "aperturedb_workflows-9.9.9-py3-none-any.whl")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("bump the version", result.stderr)
+        self.assertIn("must match the SDK version", result.stderr)
         self.assertFalse((self.root / "built").exists())
         self.assertFalse((self.root / "pushed").exists())
 
