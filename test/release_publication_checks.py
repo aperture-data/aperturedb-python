@@ -28,11 +28,11 @@ class PublicationControls(unittest.TestCase):
 
         def request(method, path, body, token):
             calls.append((method, path, body, token))
-            return 200, {"id": 7, "tag_name": "v9.9.9", "body": "PRIVATE_RELEASE_BODY"}
+            return 200, {"id": 7, "tag_name": "9.9.9", "body": "PRIVATE_RELEASE_BODY"}
         result = release.publish("9.9.9", COMMIT, TOKEN, request)
         self.assertEqual(
-            result, {"state": "updated", "release_id": 7, "tag": "v9.9.9", "commit": COMMIT})
-        self.assertEqual(calls, [("GET", "/releases/tags/v9.9.9", None, TOKEN),
+            result, {"state": "updated", "release_id": 7, "tag": "9.9.9", "commit": COMMIT})
+        self.assertEqual(calls, [("GET", "/releases/tags/9.9.9", None, TOKEN),
                                  ("PATCH", "/releases/7", {"target_commitish": COMMIT}, TOKEN)])
         self.assertNotIn("PRIVATE_RELEASE_BODY", json.dumps(result))
 
@@ -41,7 +41,7 @@ class PublicationControls(unittest.TestCase):
 
         def request(method, path, body, token):
             calls.append((method, path, body))
-            return (404, None) if method == "GET" else (201, {"id": 8, "tag_name": "v9.9.9"})
+            return (404, None) if method == "GET" else (201, {"id": 8, "tag_name": "9.9.9"})
         self.assertEqual(release.publish(
             "9.9.9", COMMIT, TOKEN, request)["state"], "created")
         self.assertEqual(calls[1][0:2], ("POST", "/releases"))
@@ -49,10 +49,10 @@ class PublicationControls(unittest.TestCase):
 
     def test_failure_output_never_contains_token_commands_or_raw_bodies(self):
         for replies in [[(403, {"body": "PRIVATE"})],
-                        [(200, {"id": 7, "tag_name": "v9.9.9"}),
+                        [(200, {"id": 7, "tag_name": "9.9.9"}),
                          (500, {"body": "PRIVATE"})],
-                        [(200, {"id": True, "tag_name": "v9.9.9"})],
-                        [(200, {"id": 7, "tag_name": "v9.9.9", "immutable": True})]]:
+                        [(200, {"id": True, "tag_name": "9.9.9"})],
+                        [(200, {"id": 7, "tag_name": "9.9.9", "immutable": True})]]:
             stream = io.StringIO()
             with patch.dict(os.environ, {"TOKEN": TOKEN}, clear=True), redirect_stdout(stream):
                 iterator = iter(replies)
@@ -76,7 +76,7 @@ class PublicationControls(unittest.TestCase):
                 pass
 
             def read(self, limit):
-                return b'{"id":7,"tag_name":"v9.9.9"}'
+                return b'{"id":7,"tag_name":"9.9.9"}'
 
         class Opener:
             def open(self, request, timeout):
@@ -105,7 +105,7 @@ class PublicationControls(unittest.TestCase):
                 raise error
         with patch.object(release.urllib.request, "build_opener", return_value=Opener()):
             self.assertEqual(release.github(
-                "GET", "/releases/tags/v9.9.9", None, TOKEN), (403, None))
+                "GET", "/releases/tags/9.9.9", None, TOKEN), (403, None))
 
     def test_invalid_version_commit_status_and_identity_fail_closed(self):
         for version, commit in [("SECRET/path", COMMIT), ("9.9.9", "SECRET")]:
@@ -116,8 +116,8 @@ class PublicationControls(unittest.TestCase):
             with self.assertRaises(release.PublicationError):
                 release.publish("9.9.9", COMMIT, TOKEN,
                                 lambda *_: (status, {}))
-        replies = iter([(200, {"id": 7, "tag_name": "v9.9.9"}),
-                        (200, {"id": 8, "tag_name": "v9.9.9"})])
+        replies = iter([(200, {"id": 7, "tag_name": "9.9.9"}),
+                        (200, {"id": 8, "tag_name": "9.9.9"})])
         with self.assertRaises(release.PublicationError):
             release.publish("9.9.9", COMMIT, TOKEN, lambda *_: next(replies))
 
@@ -139,19 +139,19 @@ class PublicationControls(unittest.TestCase):
             git("add", ".")
             git("commit", "-m", "old")
             old = git("rev-parse", "HEAD")
-            git("tag", "v9.9.9")
+            git("tag", "9.9.9")
             (work / "changed").write_text("new source\n")
             git("add", ".")
             git("commit", "-m", "new")
             current = git("rev-parse", "HEAD")
             git("remote", "add", "origin", str(origin))
             expected = current if remote_matches else old
-            git("push", "origin", expected + ":refs/tags/v9.9.9")
+            git("push", "origin", expected + ":refs/tags/9.9.9")
             result = subprocess.run(["bash", str(ROOT / "tag.sh")], cwd=work,
                                     env=env | {"TAG_BASE": old}, capture_output=True)
-            self.assertEqual(git("rev-parse", "refs/tags/v9.9.9"), current)
+            self.assertEqual(git("rev-parse", "refs/tags/9.9.9"), current)
             self.assertEqual(git("--git-dir=" + str(origin),
-                             "rev-parse", "refs/tags/v9.9.9"), expected)
+                             "rev-parse", "refs/tags/9.9.9"), expected)
             if remote_matches:
                 self.assertEqual(result.returncode, 0)
             else:

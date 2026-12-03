@@ -68,7 +68,7 @@ def publish(version, commit, token, transport=github):
         raise PublicationError("invalid_commit")
     if not isinstance(token, str) or not 0 < len(token) <= 8192 or "\r" in token or "\n" in token:
         raise PublicationError("missing_or_invalid_token")
-    tag = "v" + version
+    tag = version
     status, existing = transport("GET", "/releases/tags/" + tag, None, token)
     if type(status) is not int or not 100 <= status <= 599:
         raise PublicationError("invalid_http_status")

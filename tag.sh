@@ -17,5 +17,6 @@ echo "Build version: $BUILD_VERSION"
 
 git config --local user.name "github-actions[bot]"
 git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-git tag -f "v$BUILD_VERSION" "$(git rev-parse HEAD)"
-git push origin "v$BUILD_VERSION"
+# Release tags are the bare version, without a "v" prefix.
+git tag -f "$BUILD_VERSION" "$(git rev-parse HEAD)"
+git push origin "refs/tags/$BUILD_VERSION"
