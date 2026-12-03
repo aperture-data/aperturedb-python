@@ -20,8 +20,12 @@ class ImageProperties(Transformer):
 
         try:
             utils = self.get_utils()
-            if "adb_data_source" not in utils.get_indexed_props("_Image"):
-                utils.create_entity_index("_Image", "adb_data_source")
+            selector = self._media_index_class("Image", utils.client)
+            if selector is None:
+                logger.warning(
+                    "No image class found; adb_data_source is not indexed")
+            elif "adb_data_source" not in utils.get_indexed_props(selector):
+                utils.create_entity_index(selector, "adb_data_source")
         except Exception:
             logger.exception(
                 "Error checking or creating index for _Image properties", stack_info=True)

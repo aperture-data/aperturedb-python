@@ -1,5 +1,6 @@
 from aperturedb.Subscriptable import Subscriptable
 from aperturedb.CommonLibrary import create_connector
+from aperturedb.ServerCompatibility import OBJECT_TYPES, typed_server
 from aperturedb.Utils import Utils
 import threading
 import logging
@@ -54,6 +55,7 @@ class Transformer(Subscriptable):
 
         # Inspect the first element to get the number of queries and blobs
         x = self.data[0]
+        self._first_commands = x[0]
         self._queries = len(x[0])
         self._blobs = len(x[1])
         self._blob_index = []
@@ -100,6 +102,31 @@ class Transformer(Subscriptable):
 
     def get_utils(self):
         return Utils(self.get_client())
+
+    def _media_index_class(self, object_type: str, client) -> str:
+        """
+        The class that indexes for this pipeline's media should use, such as
+        "image:Photos" for object_type "Image". ApertureDB 1.0 indexes the
+        application class: the generator's class_name, or else the class of
+        the first sampled command. It returns None when neither names one.
+        ApertureDB 0.20 indexes the built-in class, such as "_Image".
+        """
+        if not typed_server(client):
+            return "_" + object_type
+        current, seen = self.data, set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            attributes = getattr(current, "__dict__", {})
+            name = attributes.get("class_name")
+            if isinstance(name, str) and name:
+                return OBJECT_TYPES[object_type] + ":" + name
+            current = attributes.get("data", attributes.get("_source"))
+        for command in self._first_commands:
+            body = command.get("Add" + object_type) \
+                if isinstance(command, dict) else None
+            if isinstance(body, dict) and isinstance(body.get("class"), str):
+                return OBJECT_TYPES[object_type] + ":" + body["class"]
+        return None
 
     _ALLOWED_DELEGATED_ATTRIBUTES = frozenset({
         "use_dask",

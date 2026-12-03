@@ -1438,3 +1438,40 @@ def test_transformer_get_utils(mock_utils_class):
 
     assert utils is mock_utils_instance
     mock_utils_class.assert_called_once_with(mock_client)
+
+
+class ClassedData(DummyData):
+    """A generator that names its media class, like ImageDataCSV."""
+
+    def __init__(self, data, class_name):
+        super().__init__(data)
+        self.class_name = class_name
+
+
+@pytest.mark.parametrize("transformer, data, expected", [
+    (ImageProperties, ClassedData([([{"AddImage": {}}], [b"image"])], "Photos"),
+     "image:Photos"),
+    (VideoProperties, DummyData([([{"AddVideo": {"class": "Clips"}}], [b"video"])]),
+     "video:Clips"),
+], ids=["generator-class", "command-class"])
+@patch('aperturedb.transformers.transformer.Transformer.get_utils')
+def test_media_property_index_uses_the_typed_class_on_1_0(
+        mock_get_utils, transformer, data, expected):
+    mock_utils = mock_get_utils.return_value
+    mock_utils.client.hello_version = 2
+    mock_utils.get_indexed_props.return_value = []
+    transformer(CommonProperties(data, adb_data_source="test_source"))
+    mock_utils.get_indexed_props.assert_called_with(expected)
+    mock_utils.create_entity_index.assert_called_with(
+        expected, "adb_data_source")
+
+
+@patch('aperturedb.transformers.image_properties.logger')
+@patch('aperturedb.transformers.transformer.Transformer.get_utils')
+def test_media_property_index_is_skipped_without_a_class_on_1_0(
+        mock_get_utils, mock_logger):
+    mock_utils = mock_get_utils.return_value
+    mock_utils.client.hello_version = 2
+    ImageProperties(DummyData([([{"AddImage": {}}], [b"image"])]))
+    mock_utils.create_entity_index.assert_not_called()
+    assert "No image class found" in mock_logger.warning.call_args[0][0]
