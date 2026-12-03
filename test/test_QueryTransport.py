@@ -286,6 +286,16 @@ class QueryTransportTests(unittest.TestCase):
         self.assertEqual(create.call_count, 1)
         self.assertTrue(connection.closed)
 
+    def test_native_connect_failure_reports_original_cause(self):
+        connection = FakeSocket()
+        db = Connector(authenticate=False, use_ssl=False, use_keepalive=False,
+                       retry_max_attempts=1)
+        with patch.object(connection, 'connect', side_effect=ConnectionRefusedError('refused')), patch(
+                'aperturedb.Connector.socket.socket', return_value=connection):
+            with self.assertRaisesRegex(ConnectionError, 'attempts=1: refused'):
+                db.connect()
+        self.assertTrue(connection.closed)
+
     def rest(self, responses):
         db = ConnectorRest(use_ssl=False)
         db.should_authenticate = False

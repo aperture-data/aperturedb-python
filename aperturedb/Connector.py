@@ -605,7 +605,7 @@ class Connector(object):
                 if maximum and attempts >= maximum:
                     raise ConnectionError(
                         f"Could not connect to ApertureDB {self.config}; "
-                        f"self.connected=False, attempts={attempts}") from error
+                        f"self.connected=False, attempts={attempts}: {error}") from error
                 logger.warning("Connection attempt failed for %s%s", self.config,
                                f" ({details})" if details else "")
                 time.sleep(self.config.retry_interval_seconds)
