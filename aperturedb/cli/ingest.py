@@ -8,6 +8,7 @@ import time
 from typing_extensions import Annotated
 
 from aperturedb.Query import ObjectType
+from aperturedb._query_wire import HELLO_VERSION
 from aperturedb.cli.console import console
 
 
@@ -191,7 +192,6 @@ def from_csv(filepath: Annotated[str, typer.Argument(
         help="Debug mode")] = False,
     class_name: Annotated[Optional[str], typer.Option(
         help="Application class for media rows")] = None,
-    hello_version: Annotated[int, typer.Option(hidden=True)] = 1,
 ):
     """
     Ingest data from a pre generated CSV file.
@@ -218,9 +218,12 @@ def from_csv(filepath: Annotated[str, typer.Argument(
         IngestType.VIDEO: VideoDataCSV
     }
 
+    # Debug mode prints commands without connecting, so they are for
+    # ApertureDB 1.0. Ingestion uses the commands of the connected server.
     data = ingest_types[ingest_type](filepath, use_dask=use_dask,
                                      blobs_relative_to_csv=blobs_relative_to_csv,
-                                     class_name=class_name, hello_version=hello_version)
+                                     class_name=class_name,
+                                     **({"hello_version": HELLO_VERSION} if debug else {}))
     data.sample_count = len(data) if sample_count == -1 else sample_count
     if transformer or user_transformer:
         transformer = transformer or []
@@ -256,7 +259,6 @@ def from_croissant(
         help="Size of the batch")] = 1,
     num_workers: Annotated[int, typer.Option(
         help="Number of workers for ingestion")] = 1,
-    hello_version: Annotated[int, typer.Option(hidden=True)] = 1,
 ):
     """
     Ingest data from MLCroissant dataset.
@@ -272,7 +274,8 @@ def from_croissant(
 
     croissant_dataset = mlc.Dataset(url)
     if debug:
-        generation_version = hello_version
+        # Debug mode does not connect: print commands for ApertureDB 1.0.
+        generation_version = HELLO_VERSION
     else:
         from aperturedb.CommonLibrary import create_connector
         client = create_connector()
@@ -329,7 +332,6 @@ def generate_embedding_csv_from_image_csv(
         help="Number of samples to ingest (-1 for all)")] = -1,
     class_name: Annotated[Optional[str], typer.Option(
         help="Application image class for generated queries and CSV files")] = None,
-    hello_version: Annotated[int, typer.Option(hidden=True)] = 1,
 ):
     """
     Create a DescriptorDataCSV from an ImageDataCSV, using the specified transformer.
@@ -343,14 +345,13 @@ def generate_embedding_csv_from_image_csv(
     from aperturedb.ImageDataCSV import ImageDataCSV
     import numpy as np
 
-    if hello_version not in (1, 2):
-        raise ValueError("Generated CSVs support hello versions 1 and 2")
-    if hello_version == 2 and not class_name:
-        raise ValueError("Native CSV generation requires --class-name")
+    # Generation does not connect to a server. The CSVs are for ApertureDB 1.0.
+    if not class_name:
+        raise ValueError("CSV generation requires --class-name")
     if not transformer and not user_transformer:
         raise ValueError("An embedding transformer is required")
     data = ImageDataCSV(input_file, class_name=class_name,
-                        hello_version=hello_version)
+                        hello_version=HELLO_VERSION)
     data.sample_count = len(data) if sample_count == -1 else sample_count
     if transformer or user_transformer:
         transformer = transformer or []
@@ -368,7 +369,7 @@ def generate_embedding_csv_from_image_csv(
             data = stage(data, search_set_name=set_name,
                          adb_data_source=os.path.basename(input_file))
             data.sample_count = previous.sample_count
-            data.hello_version = hello_version
+            data.hello_version = HELLO_VERSION
             if hasattr(data, "_descriptorset_initialized"):
                 data._descriptorset_initialized = True
     filename = f"{os.path.basename(input_file)}_{all_transformers[-1]}"
@@ -394,8 +395,8 @@ def generate_embedding_csv_from_image_csv(
         })
         connection.append({
             "ConnectionClass": "image_descriptor",
-            (f"image:{class_name}@adb_image_sha256" if hello_version == 2 else "_Image@adb_image_sha256"): d[0][0]["AddImage"]["properties"]["adb_image_sha256"],
-            (f"descriptor:{set_name}@id" if hello_version == 2 else "_Descriptor@id"): descriptor_id,
+            f"image:{class_name}@adb_image_sha256": d[0][0]["AddImage"]["properties"]["adb_image_sha256"],
+            f"descriptor:{set_name}@id": descriptor_id,
         })
 
     with open(f"{filename}.npy", "wb") as f:
