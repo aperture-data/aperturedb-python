@@ -7,6 +7,7 @@ import importlib
 import math
 import os
 import sys
+from dataclasses import replace
 from typing import Any, Callable, Optional, Tuple, Dict, Union
 import logging
 import json
@@ -61,15 +62,15 @@ def __create_connector(configuration: Configuration):
 
 
 def _create_configuration_from_json(config: Union[Dict, str],
-                                    name: Optional[str] = None, name_required: bool = False) -> Connector:
+                                    name: Optional[str] = None, name_required: bool = False) -> Configuration:
     """
-    **Create a connector to the database from a JSON configuration.**
+    **Read a database connection configuration from JSON.**
 
     Args:
         config (Dict or str): The configuration.
 
     Returns:
-        Connector: The connector to the database.
+        Configuration: The database connection configuration.
     """
     if isinstance(config, str):
         try:
@@ -80,19 +81,14 @@ def _create_configuration_from_json(config: Union[Dict, str],
     assert isinstance(
         config, dict), f"config must be a dict or a JSON object string: {type(config)}"
 
-    # Remove the password from the configuration before logging.
-    clean_config = {k: v for k, v in config.items() if k != "password"}
-
-    # These fields are required.
-    assert "host" in config, (
-        f"host is required in the configuration: {clean_config}"
-    )
-    assert "username" in config, (
-        f"username is required in the configuration: {clean_config}"
-    )
-    assert "password" in config, (
-        f"password is required in the configuration: {clean_config}"
-    )
+    config = dict(config)
+    assert "host" in config, "host is required in the configuration"
+    if config.get("token"):
+        config.setdefault("username", None)
+        config.setdefault("password", None)
+    else:
+        assert "username" in config, "username is required for password login"
+        assert "password" in config, "password is required for password login"
 
     # These fields have no default in the Configuration class.
     if 'port' not in config:
@@ -102,9 +98,7 @@ def _create_configuration_from_json(config: Union[Dict, str],
         config["name"] = name  # will overwrite the name in the config
 
     if name_required:
-        assert "name" in config, (
-            f"name is required in the configuration: {clean_config}"
-        )
+        assert "name" in config, "name is required in the configuration"
     elif 'name' not in config:
         config["name"] = "from_json"
 
@@ -151,20 +145,16 @@ def _store_config(config: Configuration, name: str):
     logger.info(
         f"Storing and activating configuration '{name}' in the global configuration: {config}")
 
-    from aperturedb.cli.configure import create
-    create(
-        name=name,
-        host=config.host,
-        port=config.port,
-        username=config.username,
-        password=config.password,
-        use_ssl=config.use_ssl,
-        use_rest=config.use_rest,
-        ca_cert=config.ca_cert,
-        interactive=False,
-        overwrite=True,
-        active=True,
-    )
+    from aperturedb.cli.configure import _config_file_path, _write_config
+    path = _config_file_path(as_global=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        profiles = json.loads(path.read_text().strip() or "{}")
+    except FileNotFoundError:
+        profiles = {}
+    profiles[name] = replace(config, name=name)
+    profiles["active"] = name
+    _write_config(path, profiles)
 
 
 def create_connector(
