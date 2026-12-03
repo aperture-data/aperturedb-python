@@ -179,21 +179,24 @@ class ApertureDB(VectorStore):
                 "constraints": predicate("uniqueid", "in", list(ids))}}])
         return True
 
-    def _search(self, vector, k, filter=None, mmr=False, fetch_k=20, lambda_mult=0.5):
+    def _search(self, vector, k, search_kwargs, mmr=False, fetch_k=20, lambda_mult=0.5):
+        query_filter = search_kwargs.get("filter")
         operation = self.connection.clone()
         try:
             descriptors = Descriptors(operation)
             constraints = Constraints()
-            if filter is not None:
-                if isinstance(filter, Constraints):
-                    constraints = filter
-                elif isinstance(filter, list):
-                    constraints = SimpleNamespace(constraints=filter)
+            if query_filter is not None:
+                if isinstance(query_filter, Constraints):
+                    constraints = query_filter
+                elif isinstance(query_filter, list):
+                    constraints = SimpleNamespace(constraints=query_filter)
                 else:
                     raise ValueError(
                         "filter must be a Constraints instance or an expression array")
             options = dict(constraints=constraints,
-                           engine=self.engine, metric=self.metric)
+                           engine=self.engine, metric=self.metric,
+                           max_exact_scan=search_kwargs.get("max_exact_scan"),
+                           filtered_knn=search_kwargs.get("filtered_knn"))
             if mmr:
                 descriptors.find_similar_mmr(self.descriptor_class, vector, k, fetch_k,
                                              lambda_mult=lambda_mult, **options)
@@ -206,18 +209,18 @@ class ApertureDB(VectorStore):
 
     def similarity_search_with_score(self, query, k=4, **kwargs: Any):
         rows = self._search(self.embeddings.embed_query(
-            query), k, filter=kwargs.get("filter"))
+            query), k, kwargs)
         return [(self._document(row), row["_distance"]) for row in rows]
 
     def similarity_search(self, query, k=4, **kwargs: Any):
         return [doc for doc, score in self.similarity_search_with_score(query, k, **kwargs)]
 
     def similarity_search_by_vector(self, embedding, k=4, **kwargs: Any):
-        return [self._document(row) for row in self._search(embedding, k, filter=kwargs.get("filter"))]
+        return [self._document(row) for row in self._search(embedding, k, kwargs)]
 
     def max_marginal_relevance_search_by_vector(self, embedding, k=4, fetch_k=20,
                                                 lambda_mult=0.5, **kwargs: Any):
-        rows = self._search(embedding, k, filter=kwargs.get("filter"), mmr=True,
+        rows = self._search(embedding, k, kwargs, mmr=True,
                             fetch_k=fetch_k, lambda_mult=lambda_mult)
         return [self._document(row) for row in rows]
 

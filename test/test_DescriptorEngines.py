@@ -7,7 +7,7 @@ from aperturedb.DescriptorEngines import (descriptorset_engine, engines_object,
                                           select_engine)
 from aperturedb.DescriptorSetDataCSV import DescriptorSetDataCSV
 from aperturedb.Descriptors import Descriptors
-from aperturedb.Query import Query
+from aperturedb.Query import ObjectType, Query
 from aperturedb.Utils import Utils
 
 
@@ -68,6 +68,83 @@ def test_find_similar_names_an_engine(engine, resolved, expected):
         descriptors.find_similar("faces", [0.0, 1.0], 3, engine=engine)
     command = run.call_args.args[1][0]["FindDescriptor"]
     assert command.get("engine") == expected
+
+
+@pytest.mark.parametrize("engine, options", [
+    ("ACORN", {}), ("ACORN", {"max_exact_scan": 0}),
+    ("ACORN", {"max_exact_scan": 100, "filtered_knn": False}),
+    ("HNSW", {"max_exact_scan": 100, "filtered_knn": True}),
+])
+def test_knn_search_helpers_preserve_query_options(engine, options):
+    client = MagicMock()
+    client.hello_version = 2
+    client.query.return_value = ([{"GetIndexes": {"status": 0, "indexes": [
+        {"kind": engine.lower(), "params": {"metric": "L2"}}]}}], [])
+    descriptors = Descriptors(client)
+    with patch("aperturedb.Descriptors.execute_query",
+               return_value=(0, [{"FindDescriptor": {"entities": []}}], [])) as run:
+        descriptors.find_similar(
+            "faces", [0.0, 1.0], 3, engine=engine, **options)
+    command = run.call_args.args[1][0]["FindDescriptor"]
+    spec = Query.spec(set="faces", vector=[0.0, 1.0], k_neighbors=3,
+                      engine=engine, metric="L2", **options)
+    spec.db_object = ObjectType.DESCRIPTOR
+    built = spec.query(client=client)[0][0]["FindDescriptor"]
+    for params in command, built:
+        assert params["engine"] == engine and params["metric"] == "L2"
+        assert {key: params[key] for key in (
+            "max_exact_scan", "filtered_knn") if key in params} == options
+
+
+def test_legacy_knn_rejects_explicit_cap_and_preserves_filtered_knn():
+    client = MagicMock()
+    client.hello_version = 1
+    with pytest.raises(ValueError, match="max_exact_scan requires ApertureDB 1.0"):
+        Descriptors(client).find_similar(
+            "faces", [0.0], 3, engine="ACORN", max_exact_scan=0)
+    spec = Query.spec(set="faces", k_neighbors=2,
+                      engine="HNSW", filtered_knn=True)
+    spec.db_object = ObjectType.DESCRIPTOR
+    params = spec.query(client=client)[0][0]["FindDescriptor"]
+    assert params["filtered_knn"] is True and "max_exact_scan" not in params
+
+
+def test_similar_image_limit_applies_only_to_the_knn_command():
+    from aperturedb.Images import Images
+    client = MagicMock()
+    client.hello_version = 2
+    client.query.return_value = ([{"GetIndexes": {"status": 0, "indexes": [
+        {"kind": "hnsw", "params": {"metric": "L2"}}]}}], [])
+    images = Images(client, response=[{"_uniqueid": "source"}])
+    responses = [(0, [], [bytes(8)]), (0, [{"FindDescriptor": {"entities": []}},
+                                           {"FindImage": {"entities": {}}}], [])]
+    with patch("aperturedb.Images.execute_query", side_effect=responses) as execute:
+        images.get_similar_images("faces", 2, engine="HNSW", metric="L2",
+                                  filtered_knn=True, max_exact_scan=0)
+    lookup = execute.call_args_list[0].args[1][1]["FindDescriptor"]
+    search = execute.call_args_list[1].args[1][0]["FindDescriptor"]
+    assert "max_exact_scan" not in lookup and "filtered_knn" not in lookup
+    assert search["max_exact_scan"] == 0 and search["filtered_knn"] is True
+
+
+def test_sparql_forwards_knn_options():
+    pytest.importorskip("rdflib")
+    from aperturedb.SPARQL import SPARQL
+    client = MagicMock()
+    client.hello_version = 2
+    client.query.return_value = ([{"GetIndexes": {"status": 0, "indexes": [
+        {"kind": "hnsw", "params": {"metric": "L2"}}]}}], [])
+    schema = {"nodes": [{"type": "descriptor",
+                         "class": "Faces", "properties": {}}], "edges": []}
+    query = """SELECT ?d WHERE { ?d knn:similarTo [
+        knn:set "Faces"; knn:k_neighbors 2; knn:engine "HNSW"; knn:metric "L2";
+        knn:vector "[1.0,0.0]"; knn:filtered_knn true; knn:max_exact_scan 0] . }"""
+    with patch("aperturedb.SPARQL.Utils.get_schema", return_value=schema), \
+            patch("aperturedb.SPARQL.execute_query",
+                  return_value=(0, [{"FindDescriptor": {"entities": []}}], [])) as execute:
+        assert list(SPARQL(client).query(query)) == []
+    command = execute.call_args.args[1][0]["FindDescriptor"]
+    assert command["max_exact_scan"] == 0 and command["filtered_knn"] is True
 
 
 def test_query_spec_sends_an_explicit_engine():

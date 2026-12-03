@@ -9,7 +9,7 @@ from aperturedb.Sort import Sort
 from pydantic import BaseModel
 from aperturedb.Sources import Sources
 from aperturedb.ServerCompatibility import OBJECT_TYPES, hello_version as negotiated_hello_version, vector_index_commands
-from aperturedb.DescriptorEngines import engines_object, descriptor_search
+from aperturedb.DescriptorEngines import engines_object, descriptor_search, knn_options
 import struct
 
 
@@ -110,10 +110,13 @@ def get_specific(obj: BaseModel, hello_version: int = 1) -> dict:
         blob = struct.pack("%sf" % len(obj.vector), *obj.vector)
         return {"class" if hello_version >= 2 else "set": obj.set.name}, [blob]
     elif obj.type == ObjectType.DESCRIPTORSET:
-        return {
-            "name": obj.name,
-            "dimensions": obj.dimensions
-        }, []
+        params = {"name": obj.name, "dimensions": obj.dimensions}
+        if hello_version == 1:
+            for key in ("metric", "engines"):
+                value = getattr(obj, key, None)
+                if value is not None:
+                    params[key] = value
+        return params, []
     return {}, []
 
 
@@ -216,9 +219,11 @@ def generate_add_query(
         if parent or dependents:
             raise ValueError(
                 "Server 1.0 vector indexes cannot be graph objects or connection endpoints")
+        metric = getattr(obj, "metric", None)
+        engines = getattr(obj, "engines", None)
         return vector_index_commands(version, obj.name, obj.dimensions,
-                                     getattr(obj, "metric", None) or ["CS"],
-                                     getattr(obj, "engines", None) or engines_object("IVF"), props), [], index
+                                     ["CS"] if metric is None else metric,
+                                     engines_object("IVF") if engines is None else engines, props), [], index
 
     # We still want to create dummy Add* commands so that references
     # for creating already created instances are mantained.
@@ -452,7 +457,10 @@ class Query():
              vector: List[float] = None,
              k_neighbors: int = 0,
              engine: str = None,
-             metric: str = None
+             metric: str = None,
+             *,
+             max_exact_scan: int = None,
+             filtered_knn: bool = None
              ) -> Query:
         """
         The [specification](/query_language/Overview/API%20Description) for a command to be used in a query.
@@ -467,6 +475,9 @@ class Query():
                 Defaults to the preferred index on the selected descriptor class.
             metric (str, optional): Descriptor distance metric. When a client is supplied,
                 the first configured metric is selected by default.
+            max_exact_scan (int, optional): Per-search cap on automatic exact scans for
+                ACORN and filtered HNSW. Zero leaves the scan uncapped.
+            filtered_knn (bool, optional): Enable filtered graph search with HNSW.
 
         Returns:
             Query: The query object.
@@ -484,7 +495,9 @@ class Query():
             vector=vector,
             k_neighbors=k_neighbors,
             engine=engine,
-            metric=metric
+            metric=metric,
+            max_exact_scan=max_exact_scan,
+            filtered_knn=filtered_knn
         )
 
     def __init__(self,
@@ -501,7 +514,10 @@ class Query():
                  vector: List[float] = None,
                  k_neighbors: int = 0,
                  engine: str = None,
-                 metric: str = None
+                 metric: str = None,
+                 *,
+                 max_exact_scan: int = None,
+                 filtered_knn: bool = None
                  ):
         self.constraints = constraints
         self.operations = operations
@@ -517,6 +533,8 @@ class Query():
         self.k_neighbors = k_neighbors
         self.engine = engine
         self.metric = metric
+        self.max_exact_scan = max_exact_scan
+        self.filtered_knn = filtered_knn
 
     def query(self, client=None, hello_version: int = None) -> List[dict]:
         version = negotiated_hello_version(
@@ -555,6 +573,8 @@ class Query():
             cmd_params["operations"] = self.operations.operations_arr
         if self.set:
             cmd_params["with_class" if version >= 2 else "set"] = self.set
+        cmd_params.update(knn_options(self.max_exact_scan,
+                          self.filtered_knn, typed=version >= 2))
         if self.k_neighbors > 0:
             cmd_params["k_neighbors"] = self.k_neighbors
             if self.engine:

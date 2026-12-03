@@ -70,7 +70,8 @@ class SPARQL:
         for k, v in self.namespaces.items():
             self.graph.bind(k, v)
         self.knn_properties = set(self.namespaces["knn"] + p for p in [
-                                  "similarTo", "set", "vector", "k_neighbors", "knn_first", "distance", "engine", "metric"])
+                                  "similarTo", "set", "vector", "k_neighbors", "knn_first", "distance", "engine",
+                                  "metric", "filtered_knn", "max_exact_scan"])
 
         self.logger.info(
             f"SPARQL loaded {len(self.connections)} connections and {len(self.properties)} properties")
@@ -440,7 +441,10 @@ class SPARQL:
                 if "k_neighbors" in params:
                     params.update(descriptor_search(self._client, name,
                                                     params.get("engine"),
-                                                    params.get("metric")))
+                                                    params.get("metric"),
+                                                    max_exact_scan=params.get(
+                                                        "max_exact_scan"),
+                                                    filtered_knn=params.get("filtered_knn")))
                 else:
                     from aperturedb.ServerCompatibility import descriptor_selector
                     params.update(descriptor_selector(self._client, name))

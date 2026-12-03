@@ -87,6 +87,8 @@ class DescriptorSetDataModel(IdentityDataModel):
                     PropertyType.SYSTEM]
     dimensions: Annotated[int, Field(title="Dimension", description="Dimension of the descriptor set"),
                           PropertyType.SYSTEM]
+    metric: Annotated[str | list[str] | None, PropertyType.SYSTEM] = None
+    engines: Annotated[dict[str, dict] | None, PropertyType.SYSTEM] = None
 
 
 class BoundingBoxDataModel(IdentityDataModel):

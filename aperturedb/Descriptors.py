@@ -28,6 +28,9 @@ class Descriptors(Entities):
         results={"all_properties": True},
         engine: Optional[str] = None,
         metric: Optional[str] = None,
+        *,
+        max_exact_scan: Optional[int] = None,
+        filtered_knn: Optional[bool] = None,
     ):
         """
         Find similar descriptors to the input descriptor.
@@ -44,6 +47,10 @@ class Descriptors(Entities):
                 engine in the order Flat, IVF, HNSW, ACORN.
             metric (str, optional): Metric to search. Defaults to the first configured metric.
                 ``set`` names the descriptor class.
+            max_exact_scan (int, optional): Maximum matching indexed descriptors for an
+                automatic exact scan on this search. Zero leaves the scan uncapped.
+            filtered_knn (bool, optional): Enable filtered graph search with HNSW.
+                ACORN selects filtered search automatically.
 
         Returns:
             None: Populates self.response with the parsed JSON response from the database.
@@ -51,7 +58,8 @@ class Descriptors(Entities):
 
         command = {
             "FindDescriptor": {
-                **descriptor_search(self.client, set, engine, metric),
+                **descriptor_search(self.client, set, engine, metric,
+                                    max_exact_scan=max_exact_scan, filtered_knn=filtered_knn),
                 "distances": distances,
                 "blobs": blobs,
                 "results": results,

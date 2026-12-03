@@ -654,10 +654,13 @@ class Images(Entities):
     def clear_overlays(self):
         self.overlays = []
 
-    def get_similar_images(self, set_name, n_neighbors):
+    def get_similar_images(self, set_name, n_neighbors, *, engine=None, metric=None,
+                           max_exact_scan=None, filtered_knn=None):
+        """Find images using the selected descriptor index and per-search options."""
 
         imgs_return = Images(self.client)
-        search = descriptor_search(self.client, set_name)
+        search = descriptor_search(self.client, set_name, engine, metric,
+                                   max_exact_scan=max_exact_scan, filtered_knn=filtered_knn)
 
         for uniqueid in self.images_ids:
 

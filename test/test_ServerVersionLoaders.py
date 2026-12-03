@@ -450,6 +450,49 @@ class VersionedGenerators(unittest.TestCase):
                                                   'constraints': ['$' + prop, '==', 'file']}}])
                     client.close()
 
+    def test_descriptor_model_preserves_engine_settings_and_metadata(self):
+        model = DescriptorSetDataModel(name="Embeddings", dimensions=8,
+                                       metric=["L2", "CS"], engines={"acorn": {"efSearch": 64}})
+        commands, blobs, _ = generate_add_query(model, hello_version=2)
+        self.assertEqual(commands, [{"CreateIndex": {
+            "target": "descriptor", "class": "Embeddings", "property": "_blob", "kind": "acorn",
+            "params": {"dimensions": 8, "metric": ["L2", "CS"], "efSearch": 64},
+            "metadata": {"id": model.id}}}])
+        self.assertEqual(blobs, [])
+
+        model = DescriptorSetDataModel(name="Embeddings", dimensions=8)
+        commands, _, _ = generate_add_query(model, hello_version=2)
+        index = commands[0]["CreateIndex"]
+        self.assertEqual(index["kind"], "ivf")
+        self.assertEqual(index["params"], {"dimensions": 8, "metric": ["CS"]})
+
+        empty_engines = DescriptorSetDataModel(
+            name="Embeddings", dimensions=8, engines={})
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            generate_add_query(empty_engines, hello_version=2)
+
+        empty_metric = DescriptorSetDataModel(
+            name="Embeddings", dimensions=8, metric=[])
+        commands, _, _ = generate_add_query(empty_metric, hello_version=2)
+        self.assertEqual(commands[0]["CreateIndex"]["params"]["metric"], [])
+
+    def test_descriptor_model_preserves_legacy_explicit_settings_and_defaults(self):
+        settings = {"ivf": {"nlist": 16}}
+        model = DescriptorSetDataModel(
+            name="Embeddings", dimensions=8, metric="L2", engines=settings)
+        commands, _, _ = generate_add_query(model, hello_version=1)
+        legacy = commands[0]["AddDescriptorSet"]
+        self.assertEqual(legacy["metric"], "L2")
+        self.assertEqual(legacy["engines"], settings)
+        self.assertEqual(legacy["properties"], {
+                         "id": model.id, "user_type": "DescriptorSetDataModel"})
+
+        model = DescriptorSetDataModel(name="Embeddings", dimensions=8)
+        commands, _, _ = generate_add_query(model, hello_version=1)
+        legacy = commands[0]["AddDescriptorSet"]
+        self.assertNotIn("metric", legacy)
+        self.assertNotIn("engines", legacy)
+
     def test_model_queries_use_model_class_and_native_descriptor_scope(self):
         class Photo(ImageDataModel):
             class_name = 'Photos'

@@ -62,16 +62,27 @@ def descriptorset_engine(client, set_name: str) -> Optional[str]:
     return select_engine(entities[0].get("_engines")) if entities else None
 
 
-def descriptor_search(client, class_name, engine=None, metric=None):
+def knn_options(max_exact_scan=None, filtered_knn=None, *, typed=True):
+    """Serialize explicit per-search options, including zero and false."""
+    if max_exact_scan is not None and not typed:
+        raise ValueError("max_exact_scan requires ApertureDB 1.0 or later")
+    return {key: value for key, value in (("max_exact_scan", max_exact_scan),
+                                          ("filtered_knn", filtered_knn)) if value is not None}
+
+
+def descriptor_search(client, class_name, engine=None, metric=None, *,
+                      max_exact_scan=None, filtered_knn=None):
     """Build a scoped search selector for either supported server API."""
-    if not typed_server(client):
+    typed = typed_server(client)
+    options = knn_options(max_exact_scan, filtered_knn, typed=typed)
+    if not typed:
         selected = engine or descriptorset_engine(client, class_name)
         return {"set": class_name, **({"engine": selected} if selected else {}),
-                **({"metric": metric} if metric else {})}
+                **({"metric": metric} if metric else {}), **options}
     definition = vector_index(client, class_name, engine, metric)
     selected = dict(ENGINE_ORDER)[definition["kind"]]
     metrics = definition["params"]["metric"]
     if isinstance(metrics, str):
         metrics = [metrics]
     return {"with_class": class_name, "engine": selected,
-            "metric": metric or metrics[0]}
+            "metric": metric or metrics[0], **options}

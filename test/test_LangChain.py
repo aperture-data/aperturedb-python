@@ -39,6 +39,25 @@ def store():
     return result
 
 
+@pytest.mark.parametrize("method, vector, mmr", [
+    ("similarity_search_with_score", False, False),
+    ("similarity_search_by_vector", True, False),
+    ("max_marginal_relevance_search", False, True),
+])
+def test_search_forwards_filtered_knn_options(method, vector, mmr, monkeypatch):
+    vectorstore = store()
+    vectorstore.engine, vectorstore.metric = "HNSW", "L2"
+    vectorstore.connection = Mock()
+    descriptors = Mock(response=[])
+    monkeypatch.setattr("aperturedb.LangChain.Descriptors",
+                        lambda _: descriptors)
+    getattr(vectorstore, method)([1., 0., 0.] if vector else "rice", k=2,
+                                 filtered_knn=True, max_exact_scan=0)
+    called = descriptors.find_similar_mmr if mmr else descriptors.find_similar
+    assert called.call_args.kwargs["filtered_knn"] is True
+    assert called.call_args.kwargs["max_exact_scan"] == 0
+
+
 @pytest.mark.parametrize('ids,metadata', [(['a'], [{}, {}]), (['a', 'b'], [{}]),
                                           (['a', 'a'], [{}, {}]), (['', 'b'], [{}, {}])])
 def test_invalid_upsert_inputs_cannot_delete_documents(ids, metadata):

@@ -85,6 +85,13 @@ neighbors = Descriptors(client)
 neighbors.find_similar("Embeddings", vector, 10, metric="CS")
 ```
 
+On ApertureDB 1.0, pass `max_exact_scan=16384` to `find_similar` to cap an
+automatic exact scan at 16,384 matching indexed descriptors per index and
+metric. ACORN supports this limit directly. For HNSW, also pass
+`filtered_knn=True`. Omitting the cap or passing zero leaves the automatic
+scan uncapped. Raw `FindDescriptor` and `FindDescriptorBatch` queries take
+these options at the command level.
+
 This creates a descriptor set on 0.20.0 and a descriptor class/native vector
 index on 1.0.0. Existing `add_descriptorset`, listing, counting and removal helper
 names remain available and use the appropriate server representation. In 1.0,
