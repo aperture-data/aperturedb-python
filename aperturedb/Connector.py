@@ -470,7 +470,11 @@ class Connector(object):
                 isinstance(response[0], dict):
             session_info = response[0].get("RefreshToken")
 
-        if self._is_session_rejected(response) or (
+        # An upgraded server can reject a cached pair by dropping RefreshToken.
+        refresh_removed = (isinstance(response, dict) and
+                           response.get("status") == -1 and
+                           response.get("info") == "JSON Command 1: [RefreshToken]: Unknown command.")
+        if refresh_removed or self._is_session_rejected(response) or (
                 isinstance(session_info, dict) and
                 session_info.get("status") is not None and
                 session_info["status"] != STATUS_OK):

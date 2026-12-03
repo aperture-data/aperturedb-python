@@ -9,7 +9,7 @@ import pytest
 
 from aperturedb.Connector import Connector, Session, UnauthorizedException
 from aperturedb.ConnectorRest import ConnectorRest
-from aperturedb._query_wire import LEGACY_HELLO_VERSION
+from aperturedb._query_wire import HELLO_VERSION, LEGACY_HELLO_VERSION
 
 
 REJECTED = {"status": -1, "code": "unauthenticated",
@@ -110,6 +110,40 @@ def test_rejected_refresh_logs_in_again(connector, monkeypatch,
     assert connector.query(QUERY) == (SUCCESS, [])
     assert calls == ["AddEntity", "RefreshToken", "Authenticate", "AddEntity"]
     assert connector.shared_data.lock is shared_lock
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["rejected", "local-expiry"])
+@pytest.mark.parametrize("personal", [False, True], ids=["password", "personal-token"])
+def test_upgrade_replaces_cached_legacy_pair(connector, monkeypatch, expired, personal):
+    negotiated(monkeypatch, HELLO_VERSION)
+    if expired:
+        connector.shared_data.session.session_token_ttl = 0
+    if personal:
+        connector.config.password = ""
+        connector.token = "adbp_personal"
+    calls = []
+
+    def query(q, blobs=None, try_resume=True):
+        command = next(iter(q[0]))
+        calls.append(command)
+        if command == "RefreshToken":
+            assert not try_resume
+            return {"status": -1, "info": "JSON Command 1: [RefreshToken]: Unknown command."}, []
+        if command == "Authenticate":
+            assert not try_resume
+            expected = {"token": "adbp_personal"} if personal else {"password": "password"}
+            assert q[0][command] == {"username": "alice", **expected}
+            return [{"Authenticate": {"status": 0, "token": "adbs_new"}}], []
+        if connector.shared_data.session.session_token == "old":
+            return REJECTED, []
+        assert connector.shared_data.session.session_token == "adbs_new"
+        return SUCCESS, []
+
+    monkeypatch.setattr(connector, "_query", query)
+    assert connector.query(QUERY) == (SUCCESS, [])
+    assert connector.shared_data.session.signed
+    assert calls == ([] if expired else ["AddEntity"]) + [
+        "RefreshToken", "Authenticate", "AddEntity"]
 
 
 def test_failed_login_does_not_retry_original_query(connector, monkeypatch):
