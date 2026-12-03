@@ -13,13 +13,13 @@ function body(blobs = []) {
 test('raw binary data, embedded boundaries, and empty blobs', () => {
     const blobs = [Buffer.from([0, 255, 13, 10]), Buffer.from('\r\n--example\r\ninside blob'), Buffer.alloc(0)];
     const reply = decodeReply(body(blobs), type, '2');
-    assert.equal(reply.helloVersion, 2);
     assert.equal(reply.json[0].FindBlob.status, 0);
     assert.deepEqual(reply.blobs.map(value => [...value]), blobs.map(value => [...value]));
 });
-test('legacy base64 envelope remains supported', () => {
+test('rejects a base64 JSON envelope', () => {
     const bytes = Buffer.from(JSON.stringify({ json: [], blobs: ['AP8=', ''] }));
-    assert.deepEqual(decodeReply(bytes, 'application/json', null).blobs.map(value => [...value]), [[0, 255], []]);
+    assert.throws(() => decodeReply(bytes, 'application/json', null), /requires ApertureDB 1.0.0/);
+    assert.throws(() => decodeReply(bytes, 'application/json', '2'), /multipart/);
 });
 test('requires the hello header and complete MIME terminator', () => {
     assert.throws(() => decodeReply(body(), type, null));

@@ -8,7 +8,7 @@ from aperturedb.Operations import Operations
 from aperturedb.Sort import Sort
 from pydantic import BaseModel
 from aperturedb.Sources import Sources
-from aperturedb.ServerCompatibility import OBJECT_TYPES, hello_version as negotiated_hello_version, vector_index_commands
+from aperturedb.ServerCompatibility import OBJECT_TYPES, vector_index_commands
 from aperturedb.DescriptorEngines import engines_object, descriptor_search, knn_options
 import struct
 
@@ -80,7 +80,7 @@ def get_handlers():
     return source_url_handlers
 
 
-def get_specific(obj: BaseModel, hello_version: int = 1) -> dict:
+def get_specific(obj: BaseModel) -> dict:
     """This function is used to get the specific parameters for the object.
     Example: For a Descriptor object, the vector is packed into a blob.
     """
@@ -108,15 +108,12 @@ def get_specific(obj: BaseModel, hello_version: int = 1) -> dict:
         }, []
     elif obj.type == ObjectType.DESCRIPTOR:
         blob = struct.pack("%sf" % len(obj.vector), *obj.vector)
-        return {"class" if hello_version >= 2 else "set": obj.set.name}, [blob]
+        return {"class": obj.set.name}, [blob]
     elif obj.type == ObjectType.DESCRIPTORSET:
-        params = {"name": obj.name, "dimensions": obj.dimensions}
-        if hello_version == 1:
-            for key in ("metric", "engines"):
-                value = getattr(obj, key, None)
-                if value is not None:
-                    params[key] = value
-        return params, []
+        return {
+            "name": obj.name,
+            "dimensions": obj.dimensions
+        }, []
     return {}, []
 
 
@@ -125,9 +122,7 @@ def generate_add_query(
         cached: List[str] = None,
         source_field: str = None,
         index: int = 1,
-        parent: int = 0,
-        client=None,
-        hello_version: int = None) -> Tuple[List[object], List[bytearray], int]:
+        parent: int = 0) -> Tuple[List[object], List[bytearray], int]:
     """
     Takes the user model, and builds out a sequence of commands that creates
     a similar structure on ApertureDB's graph. For example, given the following
@@ -161,7 +156,6 @@ def generate_add_query(
         source_field (str, optional): Preserves the relevant connection information from user objects. Defaults to None.
         index (int, optional): The index to start creating references from. Defaults to 1.
         parent (int, optional): The parent of the current node. Defaults to None.
-        client (Connector, optional): The connected client used to select the server's command API.
 
     Returns:
         tuple : Contains 3 items:
@@ -171,10 +165,6 @@ def generate_add_query(
               in current query
     """
     source_url_handlers = get_handlers()
-    version = negotiated_hello_version(
-        client) if hello_version is None else hello_version
-    if version not in (1, 2):
-        raise ValueError("Model queries support hello versions 1 and 2")
     if cached == None:
         cached = []
     query = []
@@ -194,7 +184,7 @@ def generate_add_query(
             subobj = getattr(obj, p)
             meta = type(obj).model_fields[p].metadata
             if len(meta) > 0 and meta[0] == PropertyType.SYSTEM:
-                specific_params, specific_blobs = get_specific(obj, version)
+                specific_params, specific_blobs = get_specific(obj)
             elif isinstance(subobj, int) or isinstance(subobj, str) or isinstance(subobj, str) or isinstance(subobj, float):
                 props[p] = subobj
             elif isinstance(subobj, Enum):
@@ -204,24 +194,22 @@ def generate_add_query(
             elif isinstance(subobj, list):
                 for i, si in enumerate(subobj):
                     q, b, index = generate_add_query(
-                        si, cached=cached, source_field=f"{p}[{i}]", index=index + 1, parent=cindex,
-                        client=client, hello_version=version)
+                        si, cached=cached, source_field=f"{p}[{i}]", index=index + 1, parent=cindex)
                     dependents_blobs.extend(b)
                     dependents.extend(q)
             else:
                 q, b, index = generate_add_query(
-                    subobj, cached=cached, source_field=f"{p}", index=index + 1, parent=cindex,
-                    client=client, hello_version=version)
+                    subobj, cached=cached, source_field=f"{p}", index=index + 1, parent=cindex)
                 dependents.extend(q)
                 dependents_blobs.extend(b)
 
-    if version >= 2 and obj.type == ObjectType.DESCRIPTORSET:
+    if obj.type == ObjectType.DESCRIPTORSET:
         if parent or dependents:
             raise ValueError(
-                "Server 1.0 vector indexes cannot be graph objects or connection endpoints")
+                "Vector indexes cannot be graph objects or connection endpoints")
         metric = getattr(obj, "metric", None)
         engines = getattr(obj, "engines", None)
-        return vector_index_commands(version, obj.name, obj.dimensions,
+        return vector_index_commands(obj.name, obj.dimensions,
                                      ["CS"] if metric is None else metric,
                                      engines_object("IVF") if engines is None else engines, props), [], index
 
@@ -230,15 +218,14 @@ def generate_add_query(
     params = {
         "_ref": cindex,
         "properties": props if "id" in props else {},
+        "if_not_found": predicate(
+            "id", "==", props["id"] if "id" in props else obj.id),
     }
-    if obj.type != ObjectType.DESCRIPTORSET:
-        params["if_not_found"] = predicate(
-            "id", "==", props["id"] if "id" in props else obj.id)
     for k, v in specific_params.items():
         params[k] = v
     if obj.type == ObjectType.DESCRIPTOR:
-        params["class" if version >= 2 else "set"] = obj.set.name
-    if version >= 2 and obj.type != ObjectType.ENTITY:
+        params["class"] = obj.set.name
+    if obj.type != ObjectType.ENTITY:
         class_name = params.get("class", getattr(
             obj, "class_name", None) or type(obj).__name__)
         if not isinstance(class_name, str) or not class_name or class_name.startswith("_"):
@@ -258,8 +245,7 @@ def generate_add_query(
                     params["constraints"] = params["if_not_found"]
                     params.pop("if_not_found", None)
                 params.pop("properties", None)
-                if version >= 2:
-                    params["with_class"] = params.pop("class")
+                params["with_class"] = params.pop("class")
                 query.append(
                     QueryBuilder.find_command(obj.type.value, params=params))
         if obj.type in [ObjectType.IMAGE, ObjectType.VIDEO, ObjectType.BLOB]:
@@ -280,7 +266,7 @@ def generate_add_query(
             if obj.type == ObjectType.ENTITY:
                 query.append(
                     QueryBuilder.add_command(
-                        (getattr(obj, "class_name", None) or type(obj).__name__) if version >= 2 else type(obj).__name__, params=params))
+                        getattr(obj, "class_name", None) or type(obj).__name__, params=params))
 
         cached.append(obj.id)
 
@@ -536,14 +522,10 @@ class Query():
         self.max_exact_scan = max_exact_scan
         self.filtered_knn = filtered_knn
 
-    def query(self, client=None, hello_version: int = None) -> List[dict]:
-        version = negotiated_hello_version(
-            client) if hello_version is None else hello_version
-        if version not in (1, 2):
-            raise ValueError("Query builders support hello versions 1 and 2")
+    def query(self, client=None) -> List[dict]:
         object_type = self.db_object.value if isinstance(
             self.db_object, ObjectType) else self.db_object
-        if version >= 2 and self.with_class:
+        if self.with_class:
             target, class_name = QueryBuilder.split_type_selector(
                 self.with_class)
             if target is not None and object_type != "Entity":
@@ -572,29 +554,27 @@ class Query():
         if self.operations:
             cmd_params["operations"] = self.operations.operations_arr
         if self.set:
-            cmd_params["with_class" if version >= 2 else "set"] = self.set
-        cmd_params.update(knn_options(self.max_exact_scan,
-                          self.filtered_knn, typed=version >= 2))
+            cmd_params["with_class"] = self.set
+        cmd_params.update(knn_options(self.max_exact_scan, self.filtered_knn))
         if self.k_neighbors > 0:
             cmd_params["k_neighbors"] = self.k_neighbors
             if self.engine:
                 cmd_params["engine"] = self.engine
             if self.metric:
                 cmd_params["metric"] = self.metric
-            if version >= 2:
-                descriptor_class = self.set or self.with_class
-                if not descriptor_class:
+            descriptor_class = self.set or self.with_class
+            if not descriptor_class:
+                raise ValueError(
+                    "A descriptor class is required for nearest-neighbor search")
+            if client is None:
+                if not self.engine or not self.metric:
                     raise ValueError(
-                        "A descriptor class is required for nearest-neighbor search")
-                if client is None:
-                    if not self.engine or not self.metric:
-                        raise ValueError(
-                            "Pass client= to resolve vector-index engine and metric")
-                else:
-                    target, name = QueryBuilder.split_type_selector(
-                        descriptor_class)
-                    cmd_params.update(descriptor_search(client, name if target == "descriptor" else descriptor_class,
-                                                        self.engine, self.metric))
+                        "Pass client= to resolve vector-index engine and metric")
+            else:
+                target, name = QueryBuilder.split_type_selector(
+                    descriptor_class)
+                cmd_params.update(descriptor_search(client, name if target == "descriptor" else descriptor_class,
+                                                    self.engine, self.metric))
 
         self.blob = None
         if self.vector:
@@ -602,18 +582,16 @@ class Query():
 
         object_type = self.db_object.value if isinstance(
             self.db_object, ObjectType) else self.db_object
-        if version < 2:
-            self.with_class = self.with_class if object_type == "Entity" else object_type
-        elif object_type != "Entity" and self.with_class:
+        if object_type != "Entity" and self.with_class:
             cmd_params["with_class"] = self.with_class
         selector = self.with_class if object_type == "Entity" else object_type
         target, _ = QueryBuilder.split_type_selector(selector)
         self.registry_type = "_" + \
             next(name for name, value in OBJECT_TYPES.items()
                  if value == target) if target else selector
-        if version >= 2 and object_type == ObjectType.DESCRIPTORSET.value:
+        if object_type == ObjectType.DESCRIPTORSET.value:
             raise ValueError(
-                "Server 1.0 descriptor sets are vector indexes; use Utils.get_indexes()")
+                "Descriptor sets are vector indexes; use Utils.get_indexes()")
         cmd = QueryBuilder.find_command(
             oclass=selector, params=cmd_params)
         self.find_command = list(cmd.keys())[0]
@@ -623,8 +601,7 @@ class Query():
             blobs.append(self.blob)
 
         if self.next:
-            next_commands, next_blobs = self.next.query(
-                client=client, hello_version=version)
+            next_commands, next_blobs = self.next.query(client=client)
             list(next_commands[0].values())[0]["is_connected_to"] = {
                 "ref": self.adj_to
             }

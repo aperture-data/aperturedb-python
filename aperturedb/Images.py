@@ -670,7 +670,7 @@ class Images(Entities):
                 "blobs": False,
             }
             find_descriptor_params = {
-                **descriptor_selector(self.client, set_name),
+                **descriptor_selector(set_name),
                 "is_connected_to": {
                     "ref": 1,
                 },

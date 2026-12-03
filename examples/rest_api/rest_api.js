@@ -1,4 +1,4 @@
-/* A small dual-version browser example. Binary response values stay raw. */
+/* A small browser example for ApertureDB 1.0. Binary response values stay raw. */
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const utf8 = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 const ascii = value => Uint8Array.from(value, character => character.charCodeAt(0));
@@ -30,7 +30,7 @@ function decodeMultipart(bytes, contentType) {
             offset += 2;
             if (matches(bytes, offset, crlf)) offset += 2;
             if (json === undefined || offset !== bytes.length) throw new Error('Incomplete multipart response.');
-            return { json, blobs, helloVersion: 2 };
+            return { json, blobs };
         }
         if (!matches(bytes, offset, crlf)) throw new Error('Invalid multipart separator.');
         offset += 2;
@@ -65,15 +65,9 @@ function decodeMultipart(bytes, contentType) {
 }
 
 function decodeReply(bytes, contentType, helloHeader) {
-    if (/^multipart\/mixed(?:\s*;|$)/i.test(contentType)) {
-        if (helloHeader !== '2') throw new Error('Unsupported HTTP hello version.');
-        return decodeMultipart(bytes, contentType);
-    }
-    if (helloHeader !== null && helloHeader !== '1') throw new Error('Unsupported HTTP hello version.');
-    const reply = JSON.parse(utf8(bytes));
-    if (!reply || !('json' in reply) || !Array.isArray(reply.blobs)) throw new Error('Invalid legacy response.');
-    return { json: reply.json, helloVersion: 1,
-        blobs: reply.blobs.map(value => Uint8Array.from(atob(value), character => character.charCodeAt(0))) };
+    if (helloHeader !== '2') throw new Error('This example requires ApertureDB 1.0.0 or later.');
+    if (!/^multipart\/mixed(?:\s*;|$)/i.test(contentType)) throw new Error('Expected a multipart response.');
+    return decodeMultipart(bytes, contentType);
 }
 
 async function readResponse(response) {
@@ -101,13 +95,13 @@ async function readResponse(response) {
         response.headers.get('ApertureDB-Hello-Version'));
 }
 
-async function postQuery(url, query, blobs, token, version) {
+async function postQuery(url, query, blobs, token) {
     const body = new FormData();
     body.append('query', JSON.stringify(query));
     for (const file of blobs) {
         body.append('blobs', new Blob([file], { type: 'application/octet-stream' }), 'blobs');
     }
-    const headers = { 'ApertureDB-Hello-Version': String(version) };
+    const headers = { 'ApertureDB-Hello-Version': '2' };
     if (token) headers.Authorization = `Bearer ${token}`;
     // Redirects can replay a write. Failed requests require an explicit user action.
     const response = await fetch(url, { method: 'POST', headers, body, redirect: 'error' });
@@ -116,11 +110,11 @@ async function postQuery(url, query, blobs, token, version) {
 }
 
 function setupExample() {
-    let token = null, version = null, endpoint = '';
+    let token = null, endpoint = '';
     const output = document.getElementById('output');
     const form = document.getElementById('addimage');
     const show = value => { output.textContent += `${typeof value === 'string' ? value : JSON.stringify(value, null, 2)}\n`; };
-    const run = async (query, blobs = []) => postQuery(endpoint, query, blobs, token, version);
+    const run = async (query, blobs = []) => postQuery(endpoint, query, blobs, token);
     const check = reply => {
         if (!Array.isArray(reply.json) || reply.json.some(command => Object.values(command)[0].status < 0)) {
             throw new Error(JSON.stringify(reply.json));
@@ -128,15 +122,12 @@ function setupExample() {
         return reply.json;
     };
     const listImages = async () => {
-        const options = { blobs: false, limit: 10 };
-        if (version === 2) options.uniqueids = true;
-        else options.results = { uniqueids: true };
+        const options = { blobs: false, limit: 10, uniqueids: true };
         const metadata = check(await run([{ FindImage: options }]));
         show(metadata);
         const first = (metadata[0].FindImage.entities || [])[0];
         if (!first) return show('Upload an image to display a preview.');
-        const find = { blobs: true, as_format: 'png', constraints: version === 2 ?
-            ['$_uniqueid', '==', first._uniqueid] : { _uniqueid: ['==', first._uniqueid] } };
+        const find = { blobs: true, as_format: 'png', constraints: ['$_uniqueid', '==', first._uniqueid] };
         const reply = await run([{ FindImage: find }]);
         check(reply);
         const preview = document.getElementById('preview');
@@ -158,12 +149,12 @@ function setupExample() {
         try {
             endpoint = new URL(document.getElementById('endpoint').value, window.location.href).href;
             if (!endpoint.endsWith('/')) endpoint += '/';
-            // An empty query is harmless discovery; no GetStatus.version lookup.
-            version = (await postQuery(endpoint, [], [], null, 2)).helloVersion;
+            // An empty query checks that the gateway accepts hello version 2.
+            await postQuery(endpoint, [], [], null);
             const auth = check(await run([{ Authenticate: {
                 username: document.getElementById('username').value,
                 password: document.getElementById('password').value } }]));
-            token = auth[0].Authenticate.token ?? auth[0].Authenticate.session_token;
+            token = auth[0].Authenticate.token;
             show('Connected.');
             form.querySelector('button').disabled = false;
             await listImages();
@@ -176,8 +167,8 @@ function setupExample() {
         try {
             const file = document.getElementById('fileupload').files[0];
             if (!file) throw new Error('Select an image first.');
-            const options = { properties: { rest_api_example_id: Date.now() } };
-            if (version === 2) options.class = document.getElementById('imageclass').value;
+            const options = { class: document.getElementById('imageclass').value,
+                properties: { rest_api_example_id: Date.now() } };
             show(check(await run([{ AddImage: options }], [file])));
             await listImages();
         } catch (error) { show(error.message); }

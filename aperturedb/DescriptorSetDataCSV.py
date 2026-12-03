@@ -65,13 +65,7 @@ class DescriptorSetDataCSV(CSVParser.CSVParser):
         self.command = "AddDescriptorSet"
 
     def get_indices(self):
-        if self.hello_version >= 2:
-            return {}
-        return {
-            "entity": {
-                "_DescriptorSet": self.get_indexed_properties()
-            }
-        }
+        return {}
 
     def getitem(self, idx):
 
@@ -93,18 +87,11 @@ class DescriptorSetDataCSV(CSVParser.CSVParser):
             data["engines"] = engines_object(
                 engines if "[" not in engines else ast.literal_eval(engines))
 
-        if self.hello_version >= 2:
-            if self.constraints_keys or any(self._csv_options.get(key) for key in ("_ref", "ref", "connect", "if_not_found")):
-                raise ValueError(
-                    "Descriptor set constraints cannot be applied to a server 1.0 vector index; use native index metadata/lifecycle commands")
-            return vector_index_commands(self.hello_version, data["name"], data["dimensions"],
-                                         data["metric"], data["engines"], self.parse_properties(idx)), []
-
-        q = []
-        ads = self._basic_command(idx, custom_fields=data)
-        q.append(ads)
-
-        return q, []
+        if self.constraints_keys or any(self._csv_options.get(key) for key in ("_ref", "ref", "connect", "if_not_found")):
+            raise ValueError(
+                "Descriptor set constraints cannot be applied to a vector index; use native index metadata/lifecycle commands")
+        return vector_index_commands(data["name"], data["dimensions"],
+                                     data["metric"], data["engines"], self.parse_properties(idx)), []
 
     def validate(self):
 

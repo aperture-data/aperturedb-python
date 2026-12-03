@@ -32,9 +32,8 @@ def create_http_connector(params):
 
 
 def add_image(client, image_path, identifier, class_name):
-    command = {"properties": {"rest_api_example_id": identifier}}
-    if client.hello_version >= 2:
-        command["class"] = class_name
+    command = {"class": class_name,
+               "properties": {"rest_api_example_id": identifier}}
     with Path(image_path).open("rb") as source:
         response, _ = client.query([{"AddImage": command}], [source.read()])
     if client.check_status(response) < 0:
@@ -43,13 +42,9 @@ def add_image(client, image_path, identifier, class_name):
 
 
 def download_image(client, identifier, class_name, output_dir):
-    command = {"blobs": True, "as_format": "png",
+    command = {"blobs": True, "as_format": "png", "with_class": class_name,
+               "constraints": ["$rest_api_example_id", "==", identifier],
                "results": {"all_properties": True}}
-    if client.hello_version >= 2:
-        command.update(with_class=class_name,
-                       constraints=["$rest_api_example_id", "==", identifier])
-    else:
-        command["constraints"] = {"rest_api_example_id": ["==", identifier]}
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     pending = []

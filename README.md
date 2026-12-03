@@ -9,20 +9,21 @@ The **ApertureDB Python SDK** provides a seamless interface for interacting with
 
 This SDK includes comprehensive utilities to efficiently ingest and retrieve data, manage graph-based metadata, perform similarity searches on embeddings, and seamlessly integrate with the broader ML/AI ecosystem.
 
-## SDK 1.0.2 server compatibility
+## Connecting and querying with SDK 1.0.3
 
-SDK 1.0.2 supports server **0.20.0 and 1.0.0** over TCP/TLS and HTTP. The connector selects
-the transport and helper commands automatically. Existing
-`query()` calls retain their buffered return shape; `query_stream()` provides
-JSON metadata followed by lazy blobs/chunks on server 1.0. Queries are never
-replayed automatically after uncertain transport failures.
+SDK 1.0.3 requires ApertureDB 1.0.0 or later. For ApertureDB 0.20, use SDK
+1.0.2. The default `Connector` uses native TCP with TLS (hello version 2). For
+HTTPS, use `ConnectorRest` or a connection profile with `use_rest=True` and the
+HTTP gateway port. Use `query()` for a buffered response and `query_stream()` to
+consume blobs in chunks. If a transport failure leaves a write's outcome
+uncertain, check its effects before retrying.
 
-Server 1.0 custom queries require explicit application classes and native vector
-indexes. `AddConnection` takes a string connection name and source and destination
-references. Connection filters and index selectors group class names under
-`class` and endpoint types under `target`. Use `limit` and `offset` for paging. SDK helpers and loaders
-handle both supported APIs; custom query generators must use the selected
-server's command language. See the [server 1.0 migration and streaming guide](docs/SDK1Migration.md).
+SDK helpers and loaders generate ApertureDB 1.0 commands, and custom query
+generators must do the same. Supply application class names on inserts and use
+native vector indexes. `AddConnection` takes a connection name and source and
+destination references. Grouped connection selectors put class names under
+`class` and endpoint types under `target`.
+[Connection, query and streaming examples](docs/SDK1Migration.md)
 
 ## 🚀 Integrations & Capabilities
 
@@ -70,17 +71,13 @@ If the server rejects a session before running a query, the SDK renews it and
 retries that query once. If credentials are rejected, the query raises an
 exception.
 
-With ApertureDB 1.0, a password or assigned personal token (`adbp_`) is exchanged for a
-signed token. Set `token_lifetime` (seconds) on the connector or `Configuration` to choose how
+The SDK exchanges a password or assigned personal token (`adbp_`) for a signed
+token. Set `token_lifetime` (seconds) on the connector or `Configuration` to choose how
 long each token stays valid; without it, tokens never expire. The SDK
 signs in again shortly before the token expires, and when the server reports
 `token_expired`. A configured signed token (`adbs_`) is sent with every query as is;
 when it expires, queries raise `UnauthenticatedException` and you need a new
-token. ApertureDB 0.20 rejects `token_lifetime`.
-
-With ApertureDB 0.20, the SDK renews sessions with their refresh token. When
-the refresh token is no longer accepted, it signs in again using the password
-or personal token configured on the connector.
+token.
 
 Use a separate `Connector` for each thread, created with `db.clone()`. Clones
 share a session, so concurrent requests reuse the same login and coordinate
@@ -91,8 +88,8 @@ On servers that apply security changes immediately, existing connectors observe
 updated permissions on subsequent queries. Removing a user's access or revoking
 their configured credentials can cause those queries to fail. Queries sent to
 replicas may briefly observe earlier permissions while replication catches up.
-Permission errors are returned to the caller. Explicit `Authenticate` and
-`RefreshToken` queries also return their errors without automatic session recovery.
+Permission errors are returned to the caller. Explicit `Authenticate` queries
+also return their errors without automatic session recovery.
 
 ## 📚 Documentation & Examples
 

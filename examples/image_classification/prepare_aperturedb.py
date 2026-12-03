@@ -6,7 +6,7 @@ import argparse
 
 def main(params):
     client = create_connector()
-    coco_detection = CocoDataPyTorch("prepare_aperturedb", client=client)
+    coco_detection = CocoDataPyTorch("prepare_aperturedb")
 
     # Lets use some images from the coco which are annotated for the purpose of the demo
     images = []

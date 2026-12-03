@@ -110,13 +110,13 @@ def test_video_properties(mock_get_utils):
         ], [dummy_video_data]),
     ]
 
-    dummy_data = DummyData(data)
+    dummy_data = ClassedData(data, "Clips")
     vp = VideoProperties(dummy_data)
 
     # Verify index creation
-    mock_utils.get_indexed_props.assert_called_with("_Video")
+    mock_utils.get_indexed_props.assert_called_with("video:Clips")
     mock_utils.create_entity_index.assert_called_with(
-        "_Video", "adb_data_source")
+        "video:Clips", "adb_data_source")
 
     for i in range(len(data)):
         res = vp[i]
@@ -1455,10 +1455,9 @@ class ClassedData(DummyData):
      "video:Clips"),
 ], ids=["generator-class", "command-class"])
 @patch('aperturedb.transformers.transformer.Transformer.get_utils')
-def test_media_property_index_uses_the_typed_class_on_1_0(
+def test_media_property_index_uses_the_typed_class(
         mock_get_utils, transformer, data, expected):
     mock_utils = mock_get_utils.return_value
-    mock_utils.client.hello_version = 2
     mock_utils.get_indexed_props.return_value = []
     transformer(CommonProperties(data, adb_data_source="test_source"))
     mock_utils.get_indexed_props.assert_called_with(expected)
@@ -1468,10 +1467,9 @@ def test_media_property_index_uses_the_typed_class_on_1_0(
 
 @patch('aperturedb.transformers.image_properties.logger')
 @patch('aperturedb.transformers.transformer.Transformer.get_utils')
-def test_media_property_index_is_skipped_without_a_class_on_1_0(
+def test_media_property_index_is_skipped_without_a_class(
         mock_get_utils, mock_logger):
     mock_utils = mock_get_utils.return_value
-    mock_utils.client.hello_version = 2
     ImageProperties(DummyData([([{"AddImage": {}}], [b"image"])]))
     mock_utils.create_entity_index.assert_not_called()
     assert "No image class found" in mock_logger.warning.call_args[0][0]

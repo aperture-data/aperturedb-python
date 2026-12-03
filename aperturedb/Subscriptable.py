@@ -13,7 +13,6 @@ class Wrapper():
         self.blobs_relative_to_csv = blobs_relative_to_csv
         self._source = source
         self._indices = indices
-        self.hello_version = getattr(source, "hello_version", 1)
 
     def __len__(self):
         return len(self.list)
@@ -24,31 +23,8 @@ class Wrapper():
                            self.blobs_relative_to_csv, self._source, self._indices[i])
         return self.list[i]
 
-    def set_hello_version(self, version):
-        if self._source is None or version == self.hello_version:
-            return
-        current = self._source
-        bound = False
-        seen = set()
-        while id(current) not in seen:
-            seen.add(id(current))
-            if hasattr(current, "set_hello_version"):
-                current.set_hello_version(version)
-                bound = True
-                break
-            if "data" not in getattr(current, "__dict__", {}):
-                break
-            current.hello_version = version
-            current = current.data
-        if bound:
-            # A slice may have been sampled before connecting. Regenerate SDK
-            # commands after binding, rather than rewriting user JSON queries.
-            self.list = [self._source.getitem(index)
-                         for index in self._indices]
-            self.hello_version = version
-
     def get_indices(self):
-        if self.hello_version >= 2 and hasattr(self._source, "get_indices"):
+        if hasattr(self._source, "get_indices"):
             return self._source.get_indices()
         return {}
 

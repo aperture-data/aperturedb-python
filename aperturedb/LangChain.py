@@ -17,7 +17,7 @@ from aperturedb.CommonLibrary import create_connector
 from aperturedb.Constraints import Constraints, predicate
 from aperturedb.Descriptors import Descriptors
 from aperturedb.DescriptorEngines import select_engine
-from aperturedb.ServerCompatibility import descriptor_selector, preferred_vector_index, typed_server
+from aperturedb.ServerCompatibility import descriptor_selector, preferred_vector_index
 from aperturedb.Utils import Utils
 
 
@@ -47,30 +47,16 @@ class ApertureDB(VectorStore):
         self.connection = client if client is not None else create_connector()
         self.utils = Utils(self.connection)
         self.batch_size = batch_size
-        self._modern = typed_server(self.connection)
-        if self._modern:
-            definitions = self.utils.get_vector_indexes(descriptor_class)
-            definition = preferred_vector_index(definitions, engine, metric)
-            if definitions and definition is None:
-                raise ValueError(
-                    "Requested engine or metric is absent from the vector indexes")
-            params = definition["params"] if definition else None
-            configured_engines = {definition["kind"]: {}} if definition else {}
-            metadata = definition.get("metadata", {}) if definition else {}
-        else:
-            response, _ = self.utils.execute([{"FindDescriptorSet": {
-                "with_name": descriptor_class, "dimensions": True,
-                "engines": True, "metrics": True, "results": {"all_properties": True}}}])
-            rows = response[0]["FindDescriptorSet"].get("entities", [])
-            row = rows[0] if rows else None
-            params = {"dimensions": row["_dimensions"],
-                      "metric": row["_metrics"]} if row else None
-            metadata = row or {}
-            configured_engines = row["_engines"] if row else {}
+        definitions = self.utils.get_vector_indexes(descriptor_class)
+        definition = preferred_vector_index(definitions, engine, metric)
+        if definitions and definition is None:
+            raise ValueError(
+                "Requested engine or metric is absent from the vector indexes")
+        params = definition["params"] if definition else None
+        configured_engines = {definition["kind"]: {}} if definition else {}
+        metadata = definition.get("metadata", {}) if definition else {}
         if params is not None:
-            names = list(configured_engines) if isinstance(
-                configured_engines, dict) else configured_engines
-            if engine and engine.casefold() not in {name.casefold() for name in names}:
+            if engine and engine.casefold() not in {name.casefold() for name in configured_engines}:
                 raise ValueError(
                     "Requested engine is absent from the vector index")
             metrics = params["metric"]
@@ -100,8 +86,7 @@ class ApertureDB(VectorStore):
                                                   self.metric, [self.engine],
                                                   {"lc_" + key: value for key, value in self.properties.items()}):
                 raise RuntimeError(self.utils.client.get_last_response_str())
-        selector = "descriptor:" + descriptor_class if self._modern else "_Descriptor"
-        if not self.utils.create_entity_index(selector, "uniqueid"):
+        if not self.utils.create_entity_index("descriptor:" + descriptor_class, "uniqueid"):
             raise RuntimeError(self.utils.client.get_last_response_str())
 
     @property
@@ -141,14 +126,14 @@ class ApertureDB(VectorStore):
                 "Embeddings must be finite vectors with the configured dimensions")
         for start in range(0, len(texts), self.batch_size):
             stop = min(start + self.batch_size, len(texts))
-            query = [{"DeleteDescriptor": {**descriptor_selector(self.connection, self.descriptor_class),
+            query = [{"DeleteDescriptor": {**descriptor_selector(self.descriptor_class),
                       "constraints": predicate("uniqueid", "in", ids[start:stop])}}]
             for text, metadata, identifier in zip(texts[start:stop], metadatas[start:stop], ids[start:stop]):
                 properties = {"lc_" + key: ({"_json": value} if value is None or isinstance(value, (dict, list)) else value)
                               for key, value in metadata.items()}
                 properties.update(text=text, uniqueid=identifier)
                 query.append({"AddDescriptor": {
-                    "class" if self._modern else "set": self.descriptor_class, "properties": properties}})
+                    "class": self.descriptor_class, "properties": properties}})
             self._execute(query, [vector.tobytes()
                           for vector in vectors[start:stop]])
         return ids
@@ -164,7 +149,7 @@ class ApertureDB(VectorStore):
         if not ids:
             return []
         response, _ = self._execute([{"FindDescriptor": {
-            **descriptor_selector(self.connection, self.descriptor_class),
+            **descriptor_selector(self.descriptor_class),
             "constraints": predicate("uniqueid", "in", list(ids)),
             "results": {"all_properties": True}}}])
         return [self._document(row) for row in response[0]["FindDescriptor"].get("entities", [])]
@@ -175,7 +160,7 @@ class ApertureDB(VectorStore):
                 "Provide document IDs; use delete_vectorstore to remove the whole class")
         if ids:
             self._execute([{"DeleteDescriptor": {
-                **descriptor_selector(self.connection, self.descriptor_class),
+                **descriptor_selector(self.descriptor_class),
                 "constraints": predicate("uniqueid", "in", list(ids))}}])
         return True
 
@@ -230,8 +215,7 @@ class ApertureDB(VectorStore):
 
     def _select_relevance_score_fn(self):
         if self.metric == "CS":
-            # Native CS returns a similarity; legacy releases expose the same
-            # configured score through the descriptor helper.
+            # Native CS returns a similarity.
             return lambda score: (score + 1.0) / 2.0
         if self.metric == "L2":
             return lambda distance: 1.0 / (1.0 + distance)
@@ -247,8 +231,4 @@ class ApertureDB(VectorStore):
     @classmethod
     def list_vectorstores(cls, *, client=None):
         utils = Utils(client if client is not None else create_connector())
-        if typed_server(utils.client):
-            return utils.get_vector_indexes()
-        response, _ = utils.execute([{"FindDescriptorSet": {"results": {"all_properties": True},
-                                                            "engines": True, "metrics": True, "dimensions": True}}])
-        return response[0]["FindDescriptorSet"].get("entities", [])
+        return utils.get_vector_indexes()

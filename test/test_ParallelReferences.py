@@ -39,10 +39,7 @@ def test_connect_arrays_and_nested_relationships_are_remapped():
 
 @pytest.mark.skipif(not os.getenv('ADB_COMPAT_ENDPOINTS'), reason='Set ADB_COMPAT_ENDPOINTS for native live tests')
 def test_native_parallel_owner_references():
-    endpoints = [entry for entry in json.loads(
-        os.environ['ADB_COMPAT_ENDPOINTS']) if entry['hello_version'] == 2]
-    if not endpoints:
-        pytest.skip('No native hello-v2 endpoint configured')
+    endpoints = json.loads(os.environ['ADB_COMPAT_ENDPOINTS'])
     for endpoint in endpoints:
         cls = ConnectorRest if endpoint.get('rest') else Connector
         client = cls(host=endpoint.get('host', '127.0.0.1'), port=endpoint['port'],

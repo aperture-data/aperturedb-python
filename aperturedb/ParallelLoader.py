@@ -45,9 +45,9 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
 
         Returns:
             dict: A dictionary of the form ``{"entity": {"class_name": {"property_name"}}}``.
-            For connection indexes on server 1.0, the keys under ``"connection"`` are tuples
+            For connection indexes, the keys under ``"connection"`` are tuples
             containing the connection class, source type and class, and destination type
-            and class, in that order. On server 0.20, the key is the connection class name.
+            and class, in that order.
         """
 
         indexes = {}
@@ -78,24 +78,23 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
             "entity": {
                 "class_name": ["property_name"]
             },
-        }
-
-        or
-
-        {
-            "connection": {
-                "class_name": ["property_name"]
-            },
+            "commands": [
+                {"CreateIndex": {...}}
+            ],
         }
         ```
+
+        Connection indexes select both endpoint classes, so generators return
+        them as ``CreateIndex`` commands.
 
         Args:
             generator (Subscriptable): The Subscriptable object that is being ingested
         """
         if hasattr(generator, "get_indices"):
             indices_needed = generator.get_indices()
-            # Typed connection indexes include both endpoint classes. They
-            # cannot be represented by a legacy, globally scoped class key.
+            if indices_needed.get("connection"):
+                raise ValueError(
+                    "Return connection indexes as CreateIndex commands under 'commands'")
             commands = indices_needed.get("commands", [])
             if commands:
                 self.utils.execute(commands)
@@ -106,13 +105,6 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
                     if not self.utils.create_entity_index(entity_class, property_name):
                         logger.warning(
                             f"Failed to create index for {entity_class}.{property_name}")
-
-            # Create indexes for connections
-            for connection_class in indices_needed.get("connection", {}):
-                for property_name in indices_needed["connection"].get(connection_class, []):
-                    if not self.utils.create_connection_index(connection_class, property_name):
-                        logger.warning(
-                            f"Failed to create index for {connection_class}.{property_name}")
 
     def ingest(self, generator: Subscriptable, batchsize: int = 1, numthreads: int = 4, stats: bool = False, transformers: list = None) -> None:
         """

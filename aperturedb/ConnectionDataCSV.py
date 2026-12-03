@@ -72,23 +72,17 @@ class ConnectionDataCSV(CSVParser):
         self.command = "AddConnection"
 
     def get_indices(self):
-        if self.hello_version >= 2:
-            src_type, src_class = self._endpoint(self.src_class)
-            dst_type, dst_class = self._endpoint(self.dst_class)
-            names = self.df[CONNECTION_CLASS].unique()
-            if hasattr(names, "compute"):
-                names = names.compute()
-            return {"commands": [{"CreateIndex": {
-                **connection_selector({"src": src_class, "connection": name, "dst": dst_class},
-                                      {"src": src_type, "dst": dst_type}),
-                "property": property_name, "kind": "ordered",
-            }} for name in names
-                for property_name in self.get_indexed_properties()]}
-        return {
-            "connection": {
-                cls: self.get_indexed_properties() for cls in self.df[CONNECTION_CLASS].unique()
-            }
-        }
+        src_type, src_class = self._endpoint(self.src_class)
+        dst_type, dst_class = self._endpoint(self.dst_class)
+        names = self.df[CONNECTION_CLASS].unique()
+        if hasattr(names, "compute"):
+            names = names.compute()
+        return {"commands": [{"CreateIndex": {
+            **connection_selector({"src": src_class, "connection": name, "dst": dst_class},
+                                  {"src": src_type, "dst": dst_type}),
+            "property": property_name, "kind": "ordered",
+        }} for name in names
+            for property_name in self.get_indexed_properties()]}
 
     def getitem(self, idx):
         idx = self.df.index.start + idx
@@ -96,9 +90,8 @@ class ConnectionDataCSV(CSVParser):
         dst_value = self.df.loc[idx, self.header[2]]
         connection_class = self.df.loc[idx, CONNECTION_CLASS]
         q = []
-        if self.hello_version >= 2:
-            self._endpoint(self.src_class)
-            self._endpoint(self.dst_class)
+        self._endpoint(self.src_class)
+        self._endpoint(self.dst_class)
 
         try:
             ref_src = 1
@@ -142,7 +135,7 @@ class ConnectionDataCSV(CSVParser):
             return target, class_name
         if selector.startswith("_"):
             raise ValueError(
-                "Server 1.0 connection CSV headers require explicit typed classes, for example image:Assets@id")
+                "Connection CSV headers require explicit typed classes, for example image:Assets@id")
         return "entity", selector
 
     def validate(self):

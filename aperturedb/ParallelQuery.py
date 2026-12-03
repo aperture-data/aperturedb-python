@@ -11,7 +11,6 @@ from aperturedb.DaskManager import DaskManager
 from aperturedb.Connector import Connector
 from aperturedb.types import Commands, Blobs, CommandResponses
 from aperturedb.CommonLibrary import execute_query
-from aperturedb.ServerCompatibility import hello_version
 
 logger = logging.getLogger(__name__)
 
@@ -306,20 +305,6 @@ class ParallelQuery(Parallelizer.Parallelizer):
         """
 
         from aperturedb.transformers.transformer import Transformer
-
-        # Bind built-in generators before index setup or a transformer samples
-        # its first item. Raw lists/custom query generators are never rewritten.
-        version = hello_version(self.client)
-        current = generator
-        seen = set()
-        while id(current) not in seen:
-            seen.add(id(current))
-            if hasattr(current, "set_hello_version"):
-                current.set_hello_version(version)
-            if not isinstance(current, Transformer):
-                break
-            current.hello_version = version
-            current = current.data
 
         if transformers is not None:
             if not isinstance(transformers, (list, tuple)):

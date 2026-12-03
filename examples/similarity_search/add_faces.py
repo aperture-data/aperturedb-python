@@ -15,7 +15,7 @@ def main(params):
     utils = Utils(client)
     utils.remove_descriptorset(search_set_name)
 
-    dataset = CelebADataKaggle(client=client)
+    dataset = CelebADataKaggle()
 
     # Here's a pipeline that adds extra properties to the celebA dataset
     dataset = CommonProperties(

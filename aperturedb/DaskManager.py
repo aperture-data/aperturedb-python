@@ -69,7 +69,7 @@ class DaskManager:
                     slice = df[i:end]
                     options = dict(getattr(generator, "_csv_options", {}))
                     options["blobs_relative_to_csv"] = generator.blobs_relative_to_csv
-                    for option in ("class_name", "image_class", "hello_version"):
+                    for option in ("class_name", "image_class"):
                         if hasattr(generator, option):
                             options[option] = getattr(generator, option)
                     data = generator.__class__(filename=generator.filename,

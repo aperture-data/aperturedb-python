@@ -1,8 +1,4 @@
-"""Command helpers for the server API selected by its hello version.
-
-Raw queries use the connected server's command language. These helpers let SDK
-wrappers choose equivalent commands without inspecting GetStatus.version.
-"""
+"""Command helpers for the ApertureDB 1.0 typed-class API used by SDK wrappers."""
 from copy import deepcopy
 
 
@@ -13,37 +9,20 @@ OBJECT_TYPES = {
 }
 
 
-def hello_version(client):
-    """Return the negotiated hello version; custom legacy clients default to 1."""
-    value = getattr(client, "hello_version", 1)
-    return value if type(value) is int else 1
-
-
-def typed_server(client):
-    return hello_version(client) >= 2
-
-
-def descriptor_selector(client, class_name):
-    return {"with_class" if typed_server(client) else "set": class_name}
+def descriptor_selector(class_name):
+    return {"with_class": class_name}
 
 
 VECTOR_KINDS = ("flat", "ivf", "hnsw", "acorn")
 
 
-def vector_index_commands(version, name, dimensions, metric, engines, metadata=None):
-    """Build one native index command per engine, or one descriptor-set command."""
-    if not isinstance(name, str) or not name or (version >= 2 and name.startswith("_")):
+def vector_index_commands(name, dimensions, metric, engines, metadata=None):
+    """Build one native vector index command per engine."""
+    if not isinstance(name, str) or not name or name.startswith("_"):
         raise ValueError(
             "A descriptor class must have a nonempty application name")
     if isinstance(dimensions, bool) or int(dimensions) != dimensions or dimensions <= 0:
         raise ValueError("Descriptor dimensions must be a positive integer")
-    if version < 2:
-        definition = {"name": name, "dimensions": int(dimensions),
-                      "metric": metric, "engines": deepcopy(engines)}
-        if metadata is not None:
-            definition["properties"] = deepcopy(metadata)
-        return [{"AddDescriptorSet": definition}]
-
     if not engines:
         raise ValueError("Select at least one descriptor index kind")
     commands = []
@@ -110,9 +89,6 @@ def schema_for_display(schema):
     Public get_schema() continues to return the server's original response.
     Type-qualified labels keep identically named application classes distinct.
     """
-    # A 1.0 schema has nodes and edges, which are null when there are no classes.
-    if "nodes" not in schema and "edges" not in schema:
-        return schema
     result = deepcopy(schema)
     entities = {}
     for entry in result.get("nodes") or []:

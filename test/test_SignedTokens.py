@@ -1,4 +1,4 @@
-"""Signed-token login against ApertureDB 1.0 (hello v2), without a database."""
+"""Signed-token login and renewal, without a database."""
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -8,8 +8,7 @@ import pytest
 from aperturedb.Configuration import Configuration
 from aperturedb.Connector import Connector, UnauthenticatedException
 from aperturedb.ConnectorRest import ConnectorRest
-from aperturedb._query_wire import (
-    HELLO_VERSION, LEGACY_HELLO_VERSION, buffered_response)
+from aperturedb._query_wire import HELLO_VERSION
 
 
 QUERY = [{"FindEntity": {"results": {"count": True}}}]
@@ -18,13 +17,25 @@ EXPIRED = {"status": -1, "code": "token_expired", "info": "Token expired"}
 REJECTED = {"status": -1, "code": "unauthenticated", "info": "Bad signature"}
 
 
-def negotiated(monkeypatch, version):
-    """Make every connector, clones included, report this hello version."""
+def negotiated(monkeypatch):
+    """Make every connector, clones included, appear connected."""
 
     def connected(self, details=None):
         self.connected = True
-        self._hello_version = version
+        self._hello_version = HELLO_VERSION
     monkeypatch.setattr(Connector, "_ensure_connection", connected)
+
+
+class Reply:
+    """A complete streamed response without output blobs."""
+
+    def __init__(self, json):
+        self.json = json
+        self.blobs = iter(())
+        self.complete = True
+
+    def close(self):
+        pass
 
 
 class FakeServer:
@@ -55,7 +66,7 @@ class FakeServer:
             return self.answer(client, q), []
 
         def stream(q, blobs=None):
-            return buffered_response(self.answer(client, q), [], lambda _: None)
+            return Reply(self.answer(client, q))
 
         monkeypatch.setattr(client, "_query", query)
         monkeypatch.setattr(client, "_open_query_stream", stream)
@@ -73,7 +84,7 @@ def run(client, mode):
 
 @pytest.fixture(params=[Connector, ConnectorRest], ids=["TCP", "REST"])
 def make(request, monkeypatch):
-    negotiated(monkeypatch, HELLO_VERSION)
+    negotiated(monkeypatch)
     clients = []
 
     def make(**options):
@@ -97,7 +108,7 @@ def test_password_login_requests_lifetime_and_sends_signed_token(
         {"username": "alice", "password": "secret", "token_lifetime": 3600}]
     assert server.calls == [("Authenticate", None), ("FindEntity", "adbs_1")]
     session = client.shared_data.session
-    assert session.signed and session.session_token_ttl == 3600
+    assert session.session_token_ttl == 3600
 
 
 def test_token_without_lifetime_is_never_renewed_by_age(make, monkeypatch):
@@ -196,42 +207,10 @@ def test_personal_token_is_exchanged_and_can_renew(make, monkeypatch, mode):
     assert client.shared_data.session.session_token_ttl == 60
 
 
-def test_earlier_v2_session_response_can_refresh(make, monkeypatch):
-    client = make(token="adbp_personal")
-    calls = []
-
-    def answer(q, blobs=None, try_resume=True):
-        command = next(iter(q[0]))
-        calls.append(command)
-        if command == "FindEntity":
-            return (REJECTED if len(calls) == 2 else SUCCESS), []
-        if command == "Authenticate":
-            assert q[0][command] == {"token": "adbp_personal"}
-        else:
-            assert q[0][command] == {"refresh_token": "refresh"}
-        return [{command: {"status": 0, "session_token": "session",
-                           "refresh_token": "refresh", "session_token_expires_in": 60,
-                           "refresh_token_expires_in": 600}}], []
-
-    monkeypatch.setattr(client, "_query", answer)
-    assert client.query(QUERY) == (SUCCESS, [])
-    assert calls == ["Authenticate", "FindEntity",
-                     "RefreshToken", "FindEntity"]
-
-
 def test_configured_token_rejects_token_lifetime(make, monkeypatch):
     client = make(token="adbs_configured", token_lifetime=3600)
     server = FakeServer(monkeypatch, client)
     with pytest.raises(ValueError, match="configured signed token keeps the lifetime"):
-        client.query(QUERY)
-    assert server.calls == []
-
-
-def test_server_0_20_rejects_token_lifetime(make, monkeypatch):
-    negotiated(monkeypatch, LEGACY_HELLO_VERSION)
-    client = make(user="alice", password="secret", token_lifetime=3600)
-    server = FakeServer(monkeypatch, client)
-    with pytest.raises(ValueError, match="requires ApertureDB 1.0.0"):
         client.query(QUERY)
     assert server.calls == []
 

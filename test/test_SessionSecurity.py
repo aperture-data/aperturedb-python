@@ -67,8 +67,6 @@ def test_role_change_applies_to_existing_connection(db, user):
 def test_configured_token_stops_after_user_change(db, user):
     # A signed token cannot be passed to Authenticate, so once the server
     # rejects a configured token the SDK cannot replace it.
-    if not db.shared_data.session.signed:
-        pytest.skip("This server issues refreshable sessions")
     _, name, _ = user
     token = execute(db, "Authenticate", username=name,
                     password="SdkSessionPassword1!")["token"]
@@ -111,7 +109,7 @@ def test_concurrent_clones_reauthenticate_once(db, user, monkeypatch):
 
             def record(q, *args, _original=original, **kwargs):
                 command = next(iter(q[0]))
-                if command in ("Authenticate", "RefreshToken"):
+                if command == "Authenticate":
                     calls.append(command)
                 return _original(q, *args, **kwargs)
 
@@ -126,9 +124,7 @@ def test_concurrent_clones_reauthenticate_once(db, user, monkeypatch):
             futures = [pool.submit(write, clone) for clone in clients]
             for future in futures:
                 future.result(timeout=20)
-        # 0.20 tries the refresh token first; 1.0 signed tokens have none.
-        assert calls == (["RefreshToken", "Authenticate"]
-                         if not db.shared_data.session.signed else ["Authenticate"])
+        assert calls == ["Authenticate"]
         result = execute(db, "FindEntity", with_class=name,
                          results={"count": True})
         assert result["count"] == 1 + len(clients)

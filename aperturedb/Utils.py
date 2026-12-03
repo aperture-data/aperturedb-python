@@ -6,15 +6,14 @@ from aperturedb.Query import QueryBuilder
 from aperturedb.Constraints import predicate, to_expression
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.DescriptorEngines import engines_object
-from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_KINDS, connection_selector, hello_version,
-                                            schema_for_display, typed_server, vector_index_commands)
+from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_KINDS, connection_selector,
+                                            schema_for_display, vector_index_commands)
 from tqdm import tqdm
 from aperturedb.Connector import Connector
 import logging
 import json
 from html import escape
 from typing import List, Optional, Dict, Set, Tuple
-from aperturedb.LoggingUtils import censor_tokens
 
 HAS_GRAPHVIZ = True
 try:
@@ -31,20 +30,7 @@ except:
 
 logger = logging.getLogger(__name__)
 
-# Indexes the server creates itself and does not allow removing.
-BUILTIN_INDEXES = {("entity", "_DescriptorSet", "_name", "ordered"),
-                   ("entity", "_Descriptor", "_set_name", "ordered"),
-                   ("entity", "_Descriptor", "_create_txn", "ordered")}
-
-DESCRIPTOR_CLASS = "_Descriptor"
-DESCRIPTOR_CONNECTION_CLASS = "_DescriptorSetToDescriptor"
 DEFAULT_METADATA_BATCH_SIZE = 100_000
-
-
-def _is_builtin_index(index: dict) -> bool:
-    if isinstance(index["target"], dict):
-        return False
-    return (index["target"], index["class"], index["property"], index["kind"]) in BUILTIN_INDEXES
 
 
 def _index_command_selector(index):
@@ -197,12 +183,12 @@ class Utils(object):
         # of a kind reports that section as null.
         entities = (r.get('entities') or {}).get('classes') or {}
         connections = (r.get('connections') or {}).get('classes') or {}
-        typed_graph = isinstance(r.get("nodes"), list)
-        node_ids = {name: f"node{index}" if typed_graph else name
+        # Typed class names contain colons, so the graph uses generated IDs.
+        node_ids = {name: f"node{index}"
                     for index, name in enumerate(entities)}
         rows = [(name, row) for name, records in connections.items()
                 for row in self._normalize_class_data(records)]
-        ports = {id(row): f"connection{index}" if typed_graph else name
+        ports = {id(row): f"connection{index}"
                  for index, (name, row) in enumerate(rows)}
 
         indexed_lookup = self._indexed_lookup()
@@ -434,7 +420,7 @@ class Utils(object):
 
     def _index_selector(self, target, class_name):
         if (isinstance(class_name, str) and ":" in class_name and
-                not isinstance(target, dict) and target != "connection" and typed_server(self.client)):
+                not isinstance(target, dict) and target != "connection"):
             object_type, application_class = class_name.split(":", 1)
             targets = set(OBJECT_TYPES.values()) - {"connection"}
             if object_type in targets:
@@ -510,9 +496,9 @@ class Utils(object):
     def create_connection_index(self, class_name: str | dict, property_key, property_type=None,
                                 *, target: dict | None = None):
         """
-        Create an index for a connection class. On server 1.0, pass a class_name
-        dictionary with src, connection and dst names and a target dictionary
-        with src and dst types. On server 0.20, pass the connection class name.
+        Create an index for a connection class. Pass a class_name dictionary
+        with src, connection and dst names and a target dictionary with src
+        and dst types.
         See [CreateIndex](/query_language/Reference/db_commands/CreateIndex) in the ApertureDB documentation for more information.
         """
 
@@ -521,17 +507,13 @@ class Utils(object):
             logger.warning(f"'property_type' will be deprecated in the future")
             logger.warning(f"Please remove 'property_type' parameter")
 
-        if typed_server(self.client):
-            selector = connection_selector(class_name, target)
-            try:
-                self.execute([{"CreateIndex": {**selector, "property": property_key,
-                                               "kind": "ordered"}}], success_statuses=[0, 2])
-                return True
-            except Exception:
-                return bool(self.get_indexes(selector["target"], selector["class"], property_key, "ordered"))
-        if target is not None or not isinstance(class_name, str):
-            raise ValueError("Server 0.20 requires a connection class name")
-        return self._create_index("connection", class_name, property_key)
+        selector = connection_selector(class_name, target)
+        try:
+            self.execute([{"CreateIndex": {**selector, "property": property_key,
+                                           "kind": "ordered"}}], success_statuses=[0, 2])
+            return True
+        except Exception:
+            return bool(self.get_indexes(selector["target"], selector["class"], property_key, "ordered"))
 
     def remove_entity_index(self, class_name, property_key):
         """
@@ -547,17 +529,13 @@ class Utils(object):
         supplied to create_connection_index.
         See [RemoveIndex](/query_language/Reference/db_commands/RemoveIndex) in the ApertureDB documentation for more information.
         """
-        if typed_server(self.client):
-            selector = connection_selector(class_name, target)
-            try:
-                self.execute([{"RemoveIndex": {**selector, "property": property_key,
-                                               "kind": "ordered"}}], success_statuses=[0, 2])
-                return True
-            except Exception:
-                return False
-        if target is not None or not isinstance(class_name, str):
-            raise ValueError("Server 0.20 requires a connection class name")
-        return self._remove_index("connection", class_name, property_key)
+        selector = connection_selector(class_name, target)
+        try:
+            self.execute([{"RemoveIndex": {**selector, "property": property_key,
+                                           "kind": "ordered"}}], success_statuses=[0, 2])
+            return True
+        except Exception:
+            return False
 
     def count_images(self, constraints={}) -> int:
         """
@@ -685,8 +663,8 @@ class Utils(object):
             configured = engines if isinstance(engines, dict) else engines_object(
                 engines or ["HNSW"])
         try:
-            query = vector_index_commands(hello_version(self.client), class_name,
-                                          dimensions, metric, configured, metadata)
+            query = vector_index_commands(class_name, dimensions, metric,
+                                          configured, metadata)
             self.execute(query, success_statuses=[0, 2])
         except Exception:
             return False
@@ -696,7 +674,7 @@ class Utils(object):
                           engine=["HNSW"],
                           properties: Optional[Dict] = None) -> bool:
         """
-        Create a descriptor search space on either supported server.
+        Create a descriptor search space: a vector index on a descriptor class.
 
         Each engine gets an index on the named descriptor class, with
         ``properties`` as index metadata.
@@ -712,26 +690,7 @@ class Utils(object):
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
-        if typed_server(self.client):
-            return self.create_vector_index(name, dim, metric, engine, properties)
-        query = [{
-            "AddDescriptorSet": {
-                "name":       name,
-                "dimensions": dim,
-                "metric":     metric,
-                "engines":    engines_object(engine),
-            }
-        }]
-
-        if properties is not None:
-            query[0]["AddDescriptorSet"]["properties"] = properties
-
-        try:
-            self.execute(query)
-        except:
-            return False
-
-        return True
+        return self.create_vector_index(name, dim, metric, engine, properties)
 
     def get_vector_indexes(self, class_name: Optional[str] = None) -> List[dict]:
         """Read the vector indexes on descriptor classes, one entry per index kind."""
@@ -746,20 +705,7 @@ class Utils(object):
         Returns:
             count: The number of descriptor sets in the database.
         """
-        if typed_server(self.client):
-            return len(self.get_descriptorset_list())
-        q = [{
-            "FindDescriptorSet": {
-                "results": {
-                    "count": True,
-                }
-            }
-        }]
-
-        res, _ = self.execute(q)
-        total_descriptor_sets = res[0]["FindDescriptorSet"]["count"]
-
-        return total_descriptor_sets
+        return len(self.get_descriptorset_list())
 
     def get_descriptorset_list(self) -> List[str]:
         """
@@ -768,24 +714,7 @@ class Utils(object):
         Returns:
             sets (list of str): The list of descriptor sets in the database.
         """
-        if typed_server(self.client):
-            return list(dict.fromkeys(index["class"] for index in self.get_vector_indexes()))
-        q = [{
-            "FindDescriptorSet": {
-                "results": {
-                    "list": ["_name"],
-                }
-
-            }
-        }]
-
-        sets = []
-        res, _ = self.execute(q)
-        if res[0]["FindDescriptorSet"]["returned"] > 0:
-            sets = [ent["_name"]
-                    for ent in res[0]["FindDescriptorSet"]["entities"]]
-
-        return sets
+        return list(dict.fromkeys(index["class"] for index in self.get_vector_indexes()))
 
     def remove_descriptorset(self, set_name: str) -> bool:
         """
@@ -800,60 +729,41 @@ class Utils(object):
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
-        if typed_server(self.client):
-            try:
-                # Categories and their indexes survive deletion of their last
-                # object. Remove the dependent connection categories explicitly
-                # in the same transaction, including their scoped indexes.
-                schema = self.get_schema()
-                key = set_name.casefold()
-                if not any(node["type"] == "descriptor" and node["class"].casefold() == key
-                           for node in schema.get("nodes") or []):
-                    return True
-
-                def selected(kind, name):
-                    return kind == "descriptor" and name.casefold() == key
-
-                def touches_class(record):
-                    return any(selected(record["target"][end], record["class"][end])
-                               for end in ("src", "dst"))
-
-                edges = [edge for edge in schema.get(
-                    "edges") or [] if touches_class(edge)]
-                query = [{"DeleteDescriptor": {"with_class": set_name}}]
-                for index in self.get_indexes():
-                    node_match = isinstance(index["target"], str) and selected(
-                        index["target"], index["class"])
-                    edge_match = isinstance(
-                        index["target"], dict) and touches_class(index)
-                    if node_match or edge_match:
-                        query.append(
-                            {"RemoveIndex": _index_command_selector(index)})
-                query.extend({"RemoveClass": {"target": edge["target"], "class": edge["class"]}}
-                             for edge in edges)
-                query.append(
-                    {"RemoveClass": {"target": "descriptor", "class": set_name}})
-                self.execute(query, success_statuses=[0, 2])
-            except Exception:
-                return False
-            return True
-        q = [{
-            "FindDescriptorSet": {
-                "_ref": 1,
-                "with_name": set_name,
-
-            }
-        }, {
-            "DeleteDescriptorSet": {
-                "ref": 1
-            }
-        }]
-
         try:
-            self.execute(q)
-        except:
-            return False
+            # Categories and their indexes survive deletion of their last
+            # object. Remove the dependent connection categories explicitly
+            # in the same transaction, including their scoped indexes.
+            schema = self.get_schema()
+            key = set_name.casefold()
+            if not any(node["type"] == "descriptor" and node["class"].casefold() == key
+                       for node in schema.get("nodes") or []):
+                return True
 
+            def selected(kind, name):
+                return kind == "descriptor" and name.casefold() == key
+
+            def touches_class(record):
+                return any(selected(record["target"][end], record["class"][end])
+                           for end in ("src", "dst"))
+
+            edges = [edge for edge in schema.get(
+                "edges") or [] if touches_class(edge)]
+            query = [{"DeleteDescriptor": {"with_class": set_name}}]
+            for index in self.get_indexes():
+                node_match = isinstance(index["target"], str) and selected(
+                    index["target"], index["class"])
+                edge_match = isinstance(
+                    index["target"], dict) and touches_class(index)
+                if node_match or edge_match:
+                    query.append(
+                        {"RemoveIndex": _index_command_selector(index)})
+            query.extend({"RemoveClass": {"target": edge["target"], "class": edge["class"]}}
+                         for edge in edges)
+            query.append(
+                {"RemoveClass": {"target": "descriptor", "class": set_name}})
+            self.execute(query, success_statuses=[0, 2])
+        except Exception:
+            return False
         return True
 
     def _remove_objects(self, type, class_name, batch_size):
@@ -989,45 +899,8 @@ class Utils(object):
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
-        if typed_server(self.client):
-            return all(self.remove_descriptorset(name)
-                       for name in self.get_descriptorset_list())
-
-        self.print("Removing indexes...")
-
-        try:
-            indexes = self.get_indexes(
-                target="entity", class_name=DESCRIPTOR_CLASS)
-        except:
-            indexes = []
-
-        for index in indexes:
-            if not _is_builtin_index(index):
-                self._remove_index("entity", DESCRIPTOR_CLASS,
-                                   index["property"], index["kind"])
-
-        self.print("Done removing indexes.")
-
-        self.print("Removing connections...")
-        if not self.remove_connections(DESCRIPTOR_CONNECTION_CLASS):
-            print("Error removing connections.")
-            return False
-        self.print("Done removing connections.")
-
-        self.print("Removing descriptors...")
-        if not self.remove_entities(DESCRIPTOR_CLASS):
-            print("Error removing descriptors.")
-            return False
-        self.print("Done removing descriptors.")
-
-        sets = self.get_descriptorset_list()
-
-        self.print("Removing sets...")
-        for s in sets:
-            self.print("Removing {}...".format(s))
-            self.remove_descriptorset(s)
-
-        self.print("Done removing sets.")
+        return all(self.remove_descriptorset(name)
+                   for name in self.get_descriptorset_list())
 
     def get_indexed_props(self, class_name: str, type="entities") -> List[str]:
         """
@@ -1067,34 +940,9 @@ class Utils(object):
         Returns:
             total (int): The number of descriptors in the set.
         """
-        total = -1
-
-        if typed_server(self.client):
-            response, _ = self.execute([{"FindDescriptor": {
-                "with_class": set_name, "results": {"count": True}}}])
-            return response[0]["FindDescriptor"]["count"]
-        q = [{
-            "FindDescriptorSet": {
-                "_ref": 1,
-                "with_name": set_name,
-            }
-        }, {
-            "FindDescriptor": {
-                "set": set_name,
-                "is_connected_to": {
-                    "ref": 1,
-                    "connection_class": "_DescriptorSetToDescriptor"
-                },
-                "results": {
-                    "count": True
-                }
-            }
-        }]
-
-        res, _ = self.execute(q)
-        total = res[1]["FindDescriptor"]["count"]
-
-        return total
+        response, _ = self.execute([{"FindDescriptor": {
+            "with_class": set_name, "results": {"count": True}}}])
+        return response[0]["FindDescriptor"]["count"]
 
     def get_indexes(self, target: str | dict | None = None, class_name: str | dict | None = None,
                     property_key: Optional[str] = None, kind: Optional[str] = None) -> List[dict]:
@@ -1114,7 +962,7 @@ class Utils(object):
             indexes (List[dict]): One dict per index with "target", "class", "property", "kind" and "params".
         """
         target, class_name = self._index_selector(target, class_name)
-        if target == "connection" and typed_server(self.client):
+        if target == "connection":
             target = {}
         if isinstance(target, dict) and isinstance(class_name, str):
             class_name = {"connection": class_name}
@@ -1163,15 +1011,12 @@ class Utils(object):
         This may improve the performance of remove_all_objects.
         It may improve or degrade the performance of other operations.
 
-        Built-in indexes, which the server does not allow removing, are kept.
-
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
         def removable():
             for index in self.get_indexes():
-                if not _is_builtin_index(index):
-                    yield _index_command_selector(index)
+                yield _index_command_selector(index)
 
         try:
             query = [{"RemoveIndex": index} for index in removable()]
@@ -1196,66 +1041,27 @@ class Utils(object):
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
-        if typed_server(self.client):
-            try:
-                indexes = self.get_vector_indexes()
-                query = [{"DeleteConnection": {}}]
-                # Several native Delete commands require an explicit selector.
-                # This reserved ID cannot identify a stored object.
-                query.extend({"Delete" + name: {
-                    "constraints": predicate("_uniqueid", "!=", "0.0.0")
-                }} for name in (
-                    "Image", "Video", "Blob", "Clip", "BoundingBox",
-                    "Polygon", "Frame", "Descriptor", "Entity"))
-                query.extend({"RemoveIndex": {
-                    key: index[key] for key in ("target", "class", "property", "kind")
-                }} for index in indexes)
-                self.execute(query, success_statuses=[0, 2])
-                schema = self.get_schema()
-                return all(entry.get("matched", 0) == 0
-                           for section in ("nodes", "edges")
-                           for entry in schema.get(section) or [])
-            except Exception:
-                logger.exception("Could not remove all objects")
-                return False
-
-        cmd = {"constraints": predicate("_uniqueid", "!=", "0.0.0")}
-
-        transaction = [
-            {"DeleteImage": cmd},
-            {"DeleteVideo": cmd},
-            {"DeleteBlob": cmd},
-            {"DeleteClip": cmd},
-            # DeleteDescriptorSet also deletes the descriptors
-            {"DeleteDescriptorSet": cmd},
-
-            # All the following should be deleted automatically once the
-            # related objects are deleted.
-            # We keep them here until ApertureDB fully implements this.
-            {"DeleteBoundingBox": cmd},
-            {"DeletePolygon": cmd},
-            {"DeleteFrame": cmd},
-            {"DeleteEntity": cmd},
-            {"GetSchema": {"refresh": True}}
-        ]
-
         try:
-            response, _ = self.execute(transaction)
-            schema = response[-1]["GetSchema"]
-            if schema["status"] != 0 or schema["connections"] is not None or schema["entities"] is not None:
-                censored = censor_tokens(response)
-                if schema["status"] != 0:
-                    logger.error(f"status is non-zero: {censored}")
-                elif schema["connections"] is not None:
-                    logger.error(f"connections is not None: {censored}")
-                elif schema["entities"] is not None:
-                    logger.error(f"entities is not None: {censored}")
-            else:
-                return True
-        except BaseException as e:
-            logger.exception(e)
-
-        return False
+            indexes = self.get_vector_indexes()
+            query = [{"DeleteConnection": {}}]
+            # Several native Delete commands require an explicit selector.
+            # This reserved ID cannot identify a stored object.
+            query.extend({"Delete" + name: {
+                "constraints": predicate("_uniqueid", "!=", "0.0.0")
+            }} for name in (
+                "Image", "Video", "Blob", "Clip", "BoundingBox",
+                "Polygon", "Frame", "Descriptor", "Entity"))
+            query.extend({"RemoveIndex": {
+                key: index[key] for key in ("target", "class", "property", "kind")
+            }} for index in indexes)
+            self.execute(query, success_statuses=[0, 2])
+            schema = self.get_schema()
+            return all(entry.get("matched", 0) == 0
+                       for section in ("nodes", "edges")
+                       for entry in schema.get(section) or [])
+        except Exception:
+            logger.exception("Could not remove all objects")
+            return False
 
     def user_log_message(self, message: str, level: str = "INFO") -> None:
         """

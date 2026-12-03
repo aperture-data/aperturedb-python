@@ -81,11 +81,10 @@ class DatasetForkCompatibility(unittest.TestCase):
                     client = Connector(host='127.0.0.1', port=int(port), user='admin',
                                        password='admin', use_ssl=False)
                     marker = 'SDKFork' + uuid4().hex
-                    modern = client.hello_version >= 2
-                    scope = {'with_class': marker} if modern else {}
+                    scope = {'with_class': marker}
                     try:
                         response, _ = client.query([{'AddBlob': {
-                            **({'class': marker} if modern else {}),
+                            'class': marker,
                             'properties': {'fork_fixture': marker, 'label': 7}}}], [b'fork-payload'])
                         self.assertEqual(response[0]['AddBlob']['status'], 0)
                         dataset = ApertureDBTensorFlowDataset(client, [{'FindBlob': {

@@ -5,8 +5,7 @@ import pytest
 from aperturedb.EntityDataCSV import EntityDataCSV
 
 
-@pytest.mark.parametrize("hello_version", [1, 2])
-def test_entity_batch_matches_scalar_commands(hello_version):
+def test_entity_batch_matches_scalar_commands():
     frame = pd.DataFrame({
         "EntityClass": ["Person", "Book", "Person"] * 6,
         "constraint_id": range(1, 19),
@@ -14,8 +13,7 @@ def test_entity_batch_matches_scalar_commands(hello_version):
         "date:published": ["2020-01-01", None, "2021-02-03"] * 6,
         "constraint_date:published": ["2020-01-01", "$value", "2021-02-03"] * 6,
     }, index=pd.RangeIndex(10, 28), dtype=object)
-    data = EntityDataCSV(None, df=frame, hello_version=hello_version,
-                         strict_response_validation=True)
+    data = EntityDataCSV(None, df=frame, strict_response_validation=True)
     expected = [data[i] for i in range(len(data))]
     assert expected[1] == ([{"AddEntity": {
         "class": "Book",
@@ -26,7 +24,6 @@ def test_entity_batch_matches_scalar_commands(hello_version):
         batch = data[start:stop]
         assert list(batch) == expected[start:stop]
         assert batch.strict_response_validation
-        assert batch.hello_version == hello_version
 
 
 def test_entity_batch_reads_current_rows_in_one_pass(monkeypatch):

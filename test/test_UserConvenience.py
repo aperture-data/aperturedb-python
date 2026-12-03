@@ -6,6 +6,20 @@ from aperturedb.ConnectorRest import ConnectorRest
 from requests.sessions import Session
 
 
+def authenticated_reply():
+    """A multipart HTTP reply to every request: a successful signed login."""
+    metadata = json.dumps(
+        [{"Authenticate": {"status": 0, "token": "adbs_x"}}]).encode()
+    body = (b'--b\r\nContent-Type: application/json\r\n\r\n' + metadata +
+            b'\r\n--b--\r\n')
+    return SimpleNamespace(
+        status_code=200,
+        headers={"Content-Type": 'multipart/mixed; boundary="b"',
+                 "ApertureDB-Hello-Version": "2"},
+        iter_content=lambda chunk_size: iter([body]),
+        close=lambda: None)
+
+
 class TestUserConvenience():
     """
     This class tests some undocumented features of the Python SDK.
@@ -36,23 +50,7 @@ class TestUserConvenience():
             assert stream is True
             assert allow_redirects is False
             assert str(expected_port) in url
-            response1 = {
-                "json": [{"Authenticate": {
-                    "status": 0,
-                    "session_token": "x",
-                    "refresh_token": "2",
-                    "session_token_expires_in": 3600,
-                    "refresh_token_expires_in": 3600
-                }}],
-                "blobs": []
-            }
-
-            body = json.dumps(response1).encode()
-            r = SimpleNamespace(
-                status_code=200,
-                headers={"Content-Type": "application/json"},
-                iter_content=lambda chunk_size: iter([body]),
-                close=lambda: None)
+            r = authenticated_reply()
             posts += 1
             return r
         monkeypatch.setattr(Session, "post", mock_post)
@@ -86,23 +84,7 @@ class TestUserConvenience():
             nonlocal posts
             assert stream is True
             assert allow_redirects is False
-            response1 = {
-                "json": [{"Authenticate": {
-                    "status": 0,
-                    "session_token": "x",
-                    "refresh_token": "2",
-                    "session_token_expires_in": 3600,
-                    "refresh_token_expires_in": 3600
-                }}],
-                "blobs": []
-            }
-
-            body = json.dumps(response1).encode()
-            r = SimpleNamespace(
-                status_code=200,
-                headers={"Content-Type": "application/json"},
-                iter_content=lambda chunk_size: iter([body]),
-                close=lambda: None)
+            r = authenticated_reply()
             posts += 1
             return r
 

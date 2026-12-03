@@ -1,6 +1,6 @@
 from aperturedb.Subscriptable import Subscriptable
 from aperturedb.CommonLibrary import create_connector
-from aperturedb.ServerCompatibility import OBJECT_TYPES, typed_server
+from aperturedb.ServerCompatibility import OBJECT_TYPES
 from aperturedb.Utils import Utils
 import threading
 import logging
@@ -103,16 +103,13 @@ class Transformer(Subscriptable):
     def get_utils(self):
         return Utils(self.get_client())
 
-    def _media_index_class(self, object_type: str, client) -> str:
+    def _media_index_class(self, object_type: str) -> str:
         """
         The class that indexes for this pipeline's media should use, such as
-        "image:Photos" for object_type "Image". ApertureDB 1.0 indexes the
-        application class: the generator's class_name, or else the class of
-        the first sampled command. It returns None when neither names one.
-        ApertureDB 0.20 indexes the built-in class, such as "_Image".
+        "image:Photos" for object_type "Image": the generator's class_name, or
+        else the class of the first sampled command. It returns None when
+        neither names one.
         """
-        if not typed_server(client):
-            return "_" + object_type
         current, seen = self.data, set()
         while current is not None and id(current) not in seen:
             seen.add(id(current))

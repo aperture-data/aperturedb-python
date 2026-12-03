@@ -8,7 +8,6 @@ import time
 from typing_extensions import Annotated
 
 from aperturedb.Query import ObjectType
-from aperturedb._query_wire import HELLO_VERSION
 from aperturedb.cli.console import console
 
 
@@ -218,12 +217,9 @@ def from_csv(filepath: Annotated[str, typer.Argument(
         IngestType.VIDEO: VideoDataCSV
     }
 
-    # Debug mode prints commands without connecting, so they are for
-    # ApertureDB 1.0. Ingestion uses the commands of the connected server.
     data = ingest_types[ingest_type](filepath, use_dask=use_dask,
                                      blobs_relative_to_csv=blobs_relative_to_csv,
-                                     class_name=class_name,
-                                     **({"hello_version": HELLO_VERSION} if debug else {}))
+                                     class_name=class_name)
     data.sample_count = len(data) if sample_count == -1 else sample_count
     if transformer or user_transformer:
         transformer = transformer or []
@@ -273,18 +269,7 @@ def from_croissant(
     from aperturedb.MLCroissant import MLCroissantRecordSet, persist_metadata
 
     croissant_dataset = mlc.Dataset(url)
-    if debug:
-        # Debug mode does not connect: print commands for ApertureDB 1.0.
-        generation_version = HELLO_VERSION
-    else:
-        from aperturedb.CommonLibrary import create_connector
-        client = create_connector()
-        try:
-            generation_version = client.hello_version
-        finally:
-            client.close()
-    metadata = persist_metadata(
-        croissant_dataset, url, hello_version=generation_version)
+    metadata = persist_metadata(croissant_dataset, url)
     _process_data(
         [metadata],
         sample_count=1,
@@ -303,8 +288,7 @@ def from_croissant(
             name=record_set.name or record_set.uuid,
             flatten_json=flatten_json,
             sample_count=sample_count,
-            uuid=record_set.uuid,
-            hello_version=generation_version
+            uuid=record_set.uuid
         )
         actual_sample_count = len(data)
         _process_data(
@@ -345,13 +329,11 @@ def generate_embedding_csv_from_image_csv(
     from aperturedb.ImageDataCSV import ImageDataCSV
     import numpy as np
 
-    # Generation does not connect to a server. The CSVs are for ApertureDB 1.0.
     if not class_name:
         raise ValueError("CSV generation requires --class-name")
     if not transformer and not user_transformer:
         raise ValueError("An embedding transformer is required")
-    data = ImageDataCSV(input_file, class_name=class_name,
-                        hello_version=HELLO_VERSION)
+    data = ImageDataCSV(input_file, class_name=class_name)
     data.sample_count = len(data) if sample_count == -1 else sample_count
     if transformer or user_transformer:
         transformer = transformer or []
@@ -369,7 +351,6 @@ def generate_embedding_csv_from_image_csv(
             data = stage(data, search_set_name=set_name,
                          adb_data_source=os.path.basename(input_file))
             data.sample_count = previous.sample_count
-            data.hello_version = HELLO_VERSION
             if hasattr(data, "_descriptorset_initialized"):
                 data._descriptorset_initialized = True
     filename = f"{os.path.basename(input_file)}_{all_transformers[-1]}"

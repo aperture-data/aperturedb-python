@@ -20,7 +20,7 @@ class ImageProperties(Transformer):
 
         try:
             utils = self.get_utils()
-            selector = self._media_index_class("Image", utils.client)
+            selector = self._media_index_class("Image")
             if selector is None:
                 logger.warning(
                     "No image class found; adb_data_source is not indexed")

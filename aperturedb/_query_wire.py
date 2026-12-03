@@ -4,14 +4,12 @@ These readers deliberately do not reconnect or replay requests. Once query
 bytes have been written, a transport failure leaves its execution uncertain.
 """
 
-import io
 import json
 import struct
 from email.message import Message
 
 
 HELLO_VERSION = 2
-LEGACY_HELLO_VERSION = 1
 HELLO_HEADER = "ApertureDB-Hello-Version"
 MAX_BLOBS = (1 << 24) - 1
 CHUNK_SIZE = 64 * 1024
@@ -238,28 +236,6 @@ class QueryResponse:
             except BaseException:
                 self.complete = False
                 raise
-
-
-def buffered_response(metadata, blobs, release):
-    """Expose already-buffered legacy responses through the streaming API."""
-    result = QueryResponse(metadata, release)
-    remaining = iter(blobs)
-    count = len(blobs)
-
-    def completed():
-        nonlocal count
-        count -= 1
-        if not count:
-            result.finish()
-
-    def next_blob():
-        data = next(remaining)
-        return ResponseBlob(result, len(data), io.BytesIO(data).read, completed)
-
-    result._next_blob = next_blob
-    if not blobs:
-        result.finish()
-    return result
 
 
 def native_response(source, limit, release):

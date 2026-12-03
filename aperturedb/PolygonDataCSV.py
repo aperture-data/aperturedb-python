@@ -90,7 +90,7 @@ class PolygonDataCSV(CSVParser.CSVParser):
             },
         }
         q.append(fi)
-        if self.hello_version >= 2 and self.image_class:
+        if self.image_class:
             fi["FindImage"]["with_class"] = self.image_class
 
         polygon_fields = {

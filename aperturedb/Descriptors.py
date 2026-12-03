@@ -6,7 +6,7 @@ import numpy as np
 from aperturedb.Entities import Entities
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.DescriptorEngines import descriptor_search
-from aperturedb.ServerCompatibility import typed_server, vector_index
+from aperturedb.ServerCompatibility import vector_index
 
 logger = logging.getLogger(__name__)
 
@@ -82,16 +82,8 @@ class Descriptors(Entities):
 
     def _descriptorset_metric(self, set: str, engine=None):
         """Find default metric for descriptor set"""
-        if typed_server(self.client):
-            metrics = vector_index(self.client, set, engine)[
-                "params"]["metric"]
-            return metrics if isinstance(metrics, str) else metrics[0]
-        command = {"FindDescriptorSet": {"with_name": set, "metrics": True}}
-        query = [command]
-        _, response, _ = execute_query(self.client, query, [])
-        logger.debug(response)
-        assert self.client.last_query_ok(), response
-        return response[0]["FindDescriptorSet"]["entities"][0]["_metrics"][0]
+        metrics = vector_index(self.client, set, engine)["params"]["metric"]
+        return metrics if isinstance(metrics, str) else metrics[0]
 
     def _vector_similarity(self, v1, v2):
         """Find similarity between two vectors using the metric of the descriptor set."""

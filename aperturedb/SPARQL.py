@@ -14,7 +14,7 @@ from aperturedb.CommonLibrary import create_connector, execute_query
 from aperturedb.DescriptorEngines import descriptor_search
 from aperturedb.Utils import Utils
 from aperturedb.Constraints import Conjunction, predicate
-from aperturedb.ServerCompatibility import OBJECT_TYPES, schema_for_display, typed_server
+from aperturedb.ServerCompatibility import OBJECT_TYPES, descriptor_selector, schema_for_display
 
 SAFE_PREFIX = "adb_"
 
@@ -51,7 +51,6 @@ class SPARQL:
             client = create_connector()
         self._client = client
         self._utils = Utils(client)
-        self._modern = typed_server(client)
         self._typed_categories = {}
         self._typed_names = {}
         namespace = rdflib.Namespace("http://aperturedb.io/")
@@ -109,7 +108,7 @@ class SPARQL:
         return " .\n".join([self._format_triple(triple) for triple in triples])
 
     def _make_safe_prefix(self, suffix):
-        if self._modern and ":" in suffix:
+        if ":" in suffix:
             target, name = suffix.split(":", 1)
             if target in OBJECT_TYPES.values() and target != "connection":
                 key = target, name.casefold()
@@ -139,28 +138,26 @@ class SPARQL:
         return {"with_class": t} if self._make_command_name(t) == "FindEntity" else {}
 
     def _type_candidates(self, name):
-        if not self._modern:
-            return {self._make_safe_prefix(name)}
         if name in self._typed_categories:
             return {name}
         if ":" in name and name.split(":", 1)[0] in OBJECT_TYPES.values():
             return {self._make_safe_prefix(name)}
-        legacy = self._make_safe_prefix(name)
-        if legacy.startswith(SAFE_PREFIX):
-            target = OBJECT_TYPES.get(legacy[len(SAFE_PREFIX):])
+        family = self._make_safe_prefix(name)
+        if family.startswith(SAFE_PREFIX):
+            # A media type such as _Image selects every class of that type.
+            target = OBJECT_TYPES.get(family[len(SAFE_PREFIX):])
             if target and target not in ("entity", "connection"):
                 candidates = {key for key, value in self._typed_categories.items()
                               if value[0] == target}
-                return candidates or {legacy}
-        # Unqualified application classes have always denoted ordinary
-        # entities. Keep existing `a t:Person` queries valid on server 1.0.
+                return candidates or {family}
+        # Unqualified application classes denote ordinary entities.
         return {self._make_safe_prefix("entity:" + name)}
 
     def _type_matches(self, expected, actual):
         if expected == actual or self._make_safe_prefix(expected) == actual:
             return True
-        # get_image(s) uses the legacy media type as a family selector. On a
-        # typed server the URI additionally carries its application class.
+        # get_image(s) uses the media type as a family selector. The URI
+        # additionally carries its application class.
         return (actual in self._typed_categories and expected.startswith(SAFE_PREFIX)
                 and self._make_command_name(expected) == self._make_command_name(actual))
 
@@ -432,8 +429,7 @@ class SPARQL:
                 raise SPARQLError(
                     f"Unknown property or connection: {p}: valid connections are {self.connections.keys()}, valid properties are {self.properties.keys()}")
 
-        # Name the engine a search would use implicitly; newer servers count
-        # implicit search engines as deprecated usage.
+        # Name the engine and metric from the class's vector index.
         for cmd in query:
             params = cmd.get("FindDescriptor")
             if params and "set" in params:
@@ -441,13 +437,9 @@ class SPARQL:
                 if "k_neighbors" in params:
                     params.update(descriptor_search(self._client, name,
                                                     params.get("engine"),
-                                                    params.get("metric"),
-                                                    max_exact_scan=params.get(
-                                                        "max_exact_scan"),
-                                                    filtered_knn=params.get("filtered_knn")))
+                                                    params.get("metric")))
                 else:
-                    from aperturedb.ServerCompatibility import descriptor_selector
-                    params.update(descriptor_selector(self._client, name))
+                    params.update(descriptor_selector(name))
         result, output, _ = execute_query(self._client, query, blobs)
         solutions = set()  # process_bindings uses this to avoid yielding duplicate solutions
         yield from process_bindings(output)
@@ -531,13 +523,12 @@ class SPARQL:
         from rdflib.plugins.sparql.sparql import SPARQLError
         types = {}
         descriptor_classes = {}
-        if self._modern:
-            for subject, relation, options in triples:
-                if relation == self.namespaces["knn"] + "similarTo":
-                    for node, prop, value in triples:
-                        if node == options and prop == self.namespaces["knn"] + "set":
-                            descriptor_classes[subject] = self._make_safe_prefix(
-                                "descriptor:" + str(value.toPython()))
+        for subject, relation, options in triples:
+            if relation == self.namespaces["knn"] + "similarTo":
+                for node, prop, value in triples:
+                    if node == options and prop == self.namespaces["knn"] + "set":
+                        descriptor_classes[subject] = self._make_safe_prefix(
+                            "descriptor:" + str(value.toPython()))
         for s, p, o in triples:
             s_type = self._deduce_type(s)
             if s_type:
@@ -557,11 +548,10 @@ class SPARQL:
                     self._parse_uri_with_ns('t', o)))
             elif p in self.knn_properties:
                 if p == self.namespaces["knn"] + "similarTo":
-                    if self._modern and s not in descriptor_classes:
+                    if s not in descriptor_classes:
                         raise SPARQLError(
                             "A descriptor search requires knn:set naming its descriptor class")
-                    add_types(s, {descriptor_classes[s] if self._modern else
-                                  self._make_safe_prefix("_Descriptor")})
+                    add_types(s, {descriptor_classes[s]})
             elif p == self.namespaces["c"] + "ANY":
                 pass
             else:

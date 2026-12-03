@@ -1,8 +1,7 @@
 """Optional live SDK compatibility matrix, with no cloud dependencies.
 
 Set ADB_COMPAT_ENDPOINTS to a JSON array of endpoint objects, for example:
-[{"port":55020,"hello_version":1}, {"port":55010,"hello_version":2},
- {"port":55220,"hello_version":1,"rest":true},
+[{"port":55010,"hello_version":2},
  {"port":55110,"hello_version":2,"rest":true}].
 
 Endpoints may also specify host, use_ssl, ca_cert, and verify_hostname. The
@@ -22,7 +21,7 @@ from aperturedb.ConnectorRest import ConnectorRest
 
 class ProtocolCompatibilityTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv('ADB_COMPAT_ENDPOINTS'),
-                         'Set ADB_COMPAT_ENDPOINTS to test real 0.20 and 1.0 servers')
+                         'Set ADB_COMPAT_ENDPOINTS to test a real 1.0 server')
     def test_native_tls_http_and_streaming_matrix(self):
         endpoints = json.loads(os.environ['ADB_COMPAT_ENDPOINTS'])
         self.assertTrue(endpoints)
@@ -41,20 +40,13 @@ class ProtocolCompatibilityTests(unittest.TestCase):
             ca_cert=endpoint.get('ca_cert'),
             verify_hostname=endpoint.get('verify_hostname', False))
         try:
-            version = endpoint['hello_version']
-            self.assertEqual(client.hello_version, version)
+            self.assertEqual(client.hello_version, 2)
             for payload in (b'raw\x00\r\n\xff' * (16 * 1024), b''):
                 identifier = uuid.uuid4().hex
-                add = {'properties': {'transport_run': identifier}}
-                find = {'blobs': True}
-                # Raw query() preserves caller syntax. Helpers use the same
-                # hello selection for version-specific command generation.
-                if version == 2:
-                    add['class'] = 'TransportCompatibility' + identifier
-                    find.update(with_class=add['class'],
-                                constraints=['$transport_run', '==', identifier])
-                else:
-                    find['constraints'] = {'transport_run': ['==', identifier]}
+                add = {'class': 'TransportCompatibility' + identifier,
+                       'properties': {'transport_run': identifier}}
+                find = {'blobs': True, 'with_class': add['class'],
+                        'constraints': ['$transport_run', '==', identifier]}
                 response, blobs = client.query(
                     [{'AddBlob': add}, {'FindBlob': find}], [payload])
                 self.assert_success(response)
@@ -73,7 +65,7 @@ class ProtocolCompatibilityTests(unittest.TestCase):
                 response, blobs = client.query([{'GetStatus': {}}])
                 self.assert_success(response)
                 self.assertFalse(blobs)
-                self.assertEqual(client.hello_version, version)
+                self.assertEqual(client.hello_version, 2)
         finally:
             client.close()
 

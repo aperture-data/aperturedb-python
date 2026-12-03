@@ -26,7 +26,6 @@
 #
 from __future__ import annotations
 from typing import Optional, Any
-from . import queryMessage
 import sys
 import os
 import socket
@@ -41,12 +40,12 @@ import keepalive
 
 from threading import Lock
 from types import SimpleNamespace
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 
 from aperturedb._query_wire import (
     BufferedInput, ProtocolError, QueryResponse, HELLO_VERSION,
-    LEGACY_HELLO_VERSION, MAX_BLOBS, buffered_response, native_response)
+    MAX_BLOBS, native_response)
 from aperturedb.Configuration import Configuration, PERSONAL_TOKEN_PREFIX
 from aperturedb.LoggingUtils import censor_tokens
 
@@ -54,14 +53,13 @@ logger = logging.getLogger(__name__)
 
 
 PROTOCOL_VERSION = HELLO_VERSION
-MESSAGE_LENGTH_FORMAT = '<I'
-MESSAGE_LENGTH_SIZE = struct.calcsize(MESSAGE_LENGTH_FORMAT)
 
 # Protocol types
 PROTOCOL_TCP = 1
 PROTOCOL_SSL = 2
 
 DEFAULT_PORT = 55555
+SERVER_REQUIREMENT = "The SDK requires ApertureDB 1.0.0 or later."
 # aperturedb's param ADB_MAX_CONNECTION_MESSAGE_SIZE_MB = 2048 by default
 DEFAULT_MAX_MESSAGE_SIZE_MB = 2048
 
@@ -70,10 +68,6 @@ DEFAULT_RETRY_INTERVAL_SECONDS = 1
 DEFAULT_RETRY_MAX_ATTEMPTS = 3
 DEFAULT_SESSION_EXPIRY_OFFSET_SEC = 10
 DEFAULT_QUERY_CONNECTION_ERROR_SUPPRESSION_DELTA_SEC = 30
-
-# Session renewal constants
-RENEW_SESSION_MAX_ATTEMPTS = 3
-RENEW_SESSION_RETRY_INTERVAL_SEC = 1
 
 # Status codes
 STATUS_OK = 0
@@ -84,10 +78,6 @@ CODE_UNAUTHENTICATED = "unauthenticated"
 CODE_TOKEN_EXPIRED = "token_expired"
 
 SETUP_URL = "https://docs.aperturedata.dev/Setup/server/Local#run-aperturedb-along-with-webui-using-docker-compose"
-
-
-class UnauthorizedException(Exception):
-    pass
 
 
 class UnauthenticatedException(Exception):
@@ -102,23 +92,15 @@ def _session_expiry_offset() -> int:
 @dataclass
 class Session():
     """
-    Credentials shared by a connector and its clones.
+    The signed token shared by a connector and its clones.
 
-    ApertureDB 0.20 issues a session token with a refresh token. ApertureDB 1.0
-    issues a signed token without a refresh token (``refresh_token`` is None).
     Its lifetime (``session_token_ttl``) is the ``token_lifetime`` the client
     asked for. Without one the token never expires, and the lifetime is None.
     """
 
     session_token:      str
-    refresh_token:      Optional[str]
-    session_token_ttl:  Optional[int]
-    refresh_token_ttl:  Optional[int]
-    session_started:    time.time = time.time()
-
-    @property
-    def signed(self) -> bool:
-        return self.refresh_token is None
+    session_token_ttl:  Optional[int] = None
+    session_started:    float = field(default_factory=time.time)
 
     def valid(self) -> bool:
         if self.session_token_ttl is None:
@@ -159,9 +141,8 @@ class Connector(object):
         config (Configuration): Configuration object to use for connection.
         key (str): Aperture Key, configuration as a deflated compressed string
         token_lifetime (int): Seconds each token from a password or personal-token login stays
-            valid. Requires ApertureDB 1.0.0 or later; when unset, tokens never
-            expire. The SDK logs in again shortly before the token expires, or
-            when the server rejects it.
+            valid. When unset, tokens never expire. The SDK logs in again
+            shortly before the token expires, or when the server rejects it.
 
     The Configuration class options:
     host,port,user,password,token,use_ssl,use_keepalive,retry_interval_seconds,retrun_max_attempts
@@ -302,28 +283,21 @@ class Connector(object):
         return limit << 20
 
     @staticmethod
-    def _receive_exact(connection, size):
-        result = bytearray()
-        while len(result) < size:
-            packet = connection.recv(size - len(result))
-            if not packet:
-                raise ProtocolError("Incomplete hello message")
-            result.extend(packet)
-        return bytes(result)
-
-    def _send_msg(self, data):
-        if len(data) > self._message_limit() or len(data) >= 1 << 32:
-            raise ValueError("Query exceeds the configured message size limit")
-        self.conn.sendall(struct.pack(MESSAGE_LENGTH_FORMAT, len(data)))
-        self.conn.sendall(data)
-
-    def _recv_msg(self):
-        size = struct.unpack(MESSAGE_LENGTH_FORMAT,
-                             self._wire_input.exact(MESSAGE_LENGTH_SIZE))[0]
-        if size > self._message_limit():
-            raise ProtocolError(
-                "Response exceeds the configured message size limit")
-        return self._wire_input.exact(size)
+    def _exchange_hello(connection, protocol):
+        header = struct.Struct('<III')
+        reply = bytearray()
+        try:
+            connection.sendall(header.pack(8, HELLO_VERSION, protocol))
+            while len(reply) < header.size:
+                packet = connection.recv(header.size - len(reply))
+                if not packet:
+                    raise ProtocolError(
+                        f"Incomplete native hello reply. {SERVER_REQUIREMENT}")
+                reply.extend(packet)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as error:
+            raise ConnectionError(
+                f"Native hello failed ({error}). {SERVER_REQUIREMENT}") from error
+        return header.unpack(reply)
 
     def _token_lifetime(self) -> Optional[int]:
         lifetime = getattr(self.config, "token_lifetime", None)
@@ -341,17 +315,12 @@ class Connector(object):
             raise Exception(
                 "Either password or token must be specified for authentication")
         lifetime = self._token_lifetime()
-        self._ensure_connection("Initial connection from authentication")
-        legacy = self._hello_version == LEGACY_HELLO_VERSION
-        if legacy and lifetime is not None:
-            raise ValueError(
-                "token_lifetime requires ApertureDB 1.0.0 or later")
-        if not legacy and not password and not token.startswith(PERSONAL_TOKEN_PREFIX):
+        if not password and not token.startswith(PERSONAL_TOKEN_PREFIX):
             if lifetime is not None:
                 raise ValueError(
                     "A configured signed token keeps the lifetime it was created with")
-            self.shared_data.session = Session(
-                token, None, None, None, time.time())
+            # Authenticate does not accept signed tokens: send it with queries.
+            self.shared_data.session = Session(token)
             return
 
         arguments = {"password": password} if password else {"token": token}
@@ -360,25 +329,9 @@ class Connector(object):
         if lifetime is not None:
             arguments["token_lifetime"] = lifetime
 
+        # The server starts the lifetime when it receives the login, so
+        # timing from the request keeps the local estimate on the early side.
         started = time.time()
-        info = self._send_authenticate(arguments)
-        if isinstance(info.get("token"), str) and info["token"]:
-            self.shared_data.session = Session(
-                info["token"], None, lifetime, None, started)
-        elif all(info.get(field) for field in (
-                "session_token", "refresh_token", "session_token_expires_in",
-                "refresh_token_expires_in")):
-            # Both the 0.20 transport and early 1.0 servers return this format.
-            self.shared_data.session = Session(
-                info["session_token"], info["refresh_token"],
-                info["session_token_expires_in"], info["refresh_token_expires_in"],
-                started)
-        else:
-            raise Exception(
-                "Unexpected response from server upon authenticate request: " +
-                str(censor_tokens(info)))
-
-    def _send_authenticate(self, arguments):
         # Authentication runs under the shared session lock. A transport
         # reconnect must not try to renew the session and acquire it again.
         response, _ = self._query([{"Authenticate": arguments}],
@@ -393,22 +346,24 @@ class Connector(object):
         session_info = response[0]["Authenticate"]
         if session_info["status"] != STATUS_OK:
             raise Exception(session_info["info"])
-        return session_info
+        signed_token = session_info.get("token")
+        if not isinstance(signed_token, str) or not signed_token:
+            raise Exception(
+                "Unexpected response from server upon authenticate request: " +
+                str(censor_tokens(session_info)))
+        self.shared_data.session = Session(signed_token, lifetime, started)
 
     @staticmethod
     def _is_session_rejected(response):
         # This transaction-level rejection guarantees commands did not run.
         # Command errors, including permission errors, must not be retried.
-        if not isinstance(response, dict) or response.get("status") != -1:
-            return False
-        if "code" in response:
-            return response["code"] in (CODE_UNAUTHENTICATED, CODE_TOKEN_EXPIRED)
-        return response.get("info") == "Not Authenticated!"
+        return isinstance(response, dict) and response.get("status") == -1 and \
+            response.get("code") in (CODE_UNAUTHENTICATED, CODE_TOKEN_EXPIRED)
 
     @staticmethod
     def _is_authentication_query(query):
-        # A rejected explicit login or refresh is a credential failure. Those
-        # commands do not use the request's current session for authorization.
+        # A rejected explicit login is a credential failure. Authenticate does
+        # not use the request's current session for authorization.
         if isinstance(query, str):
             try:
                 query = json.loads(query)
@@ -416,19 +371,16 @@ class Connector(object):
                 return False
         return isinstance(query, (list, tuple)) and len(query) == 1 and \
             isinstance(query[0], dict) and \
-            any(name in query[0] for name in ("Authenticate", "RefreshToken"))
+            "Authenticate" in query[0]
 
-    def _check_session_status(self, rejected_session=None, rejection=None):
+    def _renew_session(self, rejected_session=None, rejection=None):
         with self.shared_data.lock:
             session = self.shared_data.session
             if session is not None and (session is rejected_session or
                                         not session.valid()):
                 # Another connector may have renewed this shared session while
                 # we waited for the lock or for a rejected query's response.
-                if not session.signed:
-                    self._refresh_token()
-                elif self.config.password or (self.token or "").startswith(PERSONAL_TOKEN_PREFIX):
-                    # Signed tokens have no refresh token: log in again.
+                if self.config.password or (self.token or "").startswith(PERSONAL_TOKEN_PREFIX):
                     self._login_again()
                 else:
                     self._reject_configured_token(rejection)
@@ -454,48 +406,6 @@ class Connector(object):
                            self.config.password, self.token)
         self.authenticated = True
 
-    def _refresh_token(self):
-        query = [{
-            "RefreshToken": {
-                "refresh_token": self.shared_data.session.refresh_token
-            }
-        }]
-
-        response, _ = self._query(query, [], try_resume=False)
-
-        if logger.isEnabledFor(logging.INFO):
-            logger.info(
-                f"Refresh token response: \r\n{censor_tokens(response)}")
-        session_info = None
-        if isinstance(response, (list, tuple)) and len(response) == 1 and \
-                isinstance(response[0], dict):
-            session_info = response[0].get("RefreshToken")
-
-        # An upgraded server can reject a cached pair by dropping RefreshToken.
-        refresh_removed = (isinstance(response, dict) and
-                           response.get("status") == -1 and
-                           response.get("info") == "JSON Command 1: [RefreshToken]: Unknown command.")
-        if refresh_removed or self._is_session_rejected(response) or (
-                isinstance(session_info, dict) and
-                session_info.get("status") is not None and
-                session_info["status"] != STATUS_OK):
-            # Revocation and session rotation can invalidate refresh tokens before
-            # their TTL expires. Both transaction and command rejection formats
-            # require login with the configured password or personal token.
-            self._login_again()
-            return
-
-        if not isinstance(session_info, dict) or \
-                session_info.get("status") != STATUS_OK:
-            raise UnauthorizedException(censor_tokens(response))
-
-        self.shared_data.session = Session(
-            session_info["session_token"],
-            session_info["refresh_token"],
-            session_info["session_token_expires_in"],
-            session_info["refresh_token_expires_in"],
-            time.time())
-
     def _build_ssl_context(self):
         """
         Builds an SSL context for the connection.
@@ -518,53 +428,42 @@ class Connector(object):
 
     def _connect(self):
         protocol = PROTOCOL_SSL if self.use_ssl else PROTOCOL_TCP
-        # Start one version behind: 0.20 accepts this, and 1.0 deliberately
-        # returns a v2 hint without blacklisting the connecting client.
-        version = LEGACY_HELLO_VERSION
-        for attempt in range(2):
-            connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.conn = connection
-            try:
-                connection.setsockopt(socket.SOL_TCP, socket.TCP_NODELAY, 1)
-                if self.use_keepalive:
-                    keepalive.set(connection)
-                if sys.platform.startswith('linux'):
-                    connection.setsockopt(
-                        socket.SOL_TCP, socket.TCP_QUICKACK, 1)
-                connection.settimeout(10)
-                connection.connect((self.host, self.port))
-                connection.sendall(struct.pack('<III', 8, version, protocol))
-                size, supported, selected = struct.unpack(
-                    '<III', self._receive_exact(connection, 12))
-                if size != 8 or supported not in (1, 2) or selected not in (0, 1, 2):
-                    raise ProtocolError("Unsupported or invalid server hello")
-                if supported == HELLO_VERSION and version == LEGACY_HELLO_VERSION:
-                    if selected != 0:
-                        raise ProtocolError(
-                            "Invalid server version-discovery reply")
-                    connection.close()
-                    self.conn = None
-                    version = HELLO_VERSION
-                    continue
-                if supported != version or selected != protocol:
-                    raise ProtocolError(
-                        "Server did not accept the requested transport")
-                if self.use_ssl:
-                    context = self._build_ssl_context()
-                    connection = context.wrap_socket(
-                        connection,
-                        server_hostname=self.host if self.config.verify_hostname else None)
-                    self.conn = connection
-                connection.settimeout(None)
-                self._hello_version = supported
-                self._wire_input = BufferedInput(connection.recv)
-                self.connected = True
-                self._ever_connected = True
-                return
-            except BaseException:
-                self._close_transport()
-                raise
-        raise ProtocolError("Server hello negotiation did not complete")
+        connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.conn = connection
+        try:
+            connection.setsockopt(socket.SOL_TCP, socket.TCP_NODELAY, 1)
+            if self.use_keepalive:
+                keepalive.set(connection)
+            if sys.platform.startswith('linux'):
+                connection.setsockopt(
+                    socket.SOL_TCP, socket.TCP_QUICKACK, 1)
+            connection.settimeout(10)
+            connection.connect((self.host, self.port))
+            size, supported, selected = self._exchange_hello(
+                connection, protocol)
+            if size != 8:
+                raise ProtocolError("Invalid server hello")
+            if supported != HELLO_VERSION:
+                raise ProtocolError(
+                    f"Native transport requires hello version {HELLO_VERSION} "
+                    f"(server reported {supported}). {SERVER_REQUIREMENT}")
+            if selected != protocol:
+                raise ProtocolError(
+                    "Server did not accept the requested transport")
+            if self.use_ssl:
+                context = self._build_ssl_context()
+                connection = context.wrap_socket(
+                    connection,
+                    server_hostname=self.host if self.config.verify_hostname else None)
+                self.conn = connection
+            connection.settimeout(None)
+            self._hello_version = supported
+            self._wire_input = BufferedInput(connection.recv)
+            self.connected = True
+            self._ever_connected = True
+        except BaseException:
+            self._close_transport()
+            raise
 
     def _ensure_connection(self, details=None):
         if self.connected:
@@ -598,32 +497,10 @@ class Connector(object):
         self._close_transport()
         self._ensure_connection(details)
 
-    def _prepare_query(self, query):
-        # Helpers choose version-aware command forms before reaching transport.
-        # Explicit user queries are never silently rewritten.
-        return query
-
     def _start_query_response(self, query_str, blobs, release):
         session = self.shared_data.session
         token = "" if session is None else session.session_token
         limit = self._message_limit()
-        if self._hello_version == LEGACY_HELLO_VERSION:
-            request = queryMessage.queryMessage()
-            request.json = query_str
-            request.token = token
-            request.blobs.extend(blobs)
-            self._send_msg(request.SerializeToString())
-            message = queryMessage.queryMessage()
-            data = self._recv_msg()
-            try:
-                queryMessage.ParseFromString(message, data)
-                metadata = json.loads(message.json)
-                if not isinstance(metadata, (dict, list)):
-                    raise ValueError("Expected a response array or object")
-            except Exception as error:
-                raise ProtocolError("Invalid legacy query response") from error
-            return buffered_response(metadata, list(message.blobs), release)
-
         token_json = json.dumps(token, ensure_ascii=False).encode('utf-8')
         query_json = query_str.encode('utf-8')
         size = len(token_json) + 1 + len(query_json) + 4
@@ -660,7 +537,6 @@ class Connector(object):
 
         try:
             self._ensure_connection("Initial connection from query")
-            query = self._prepare_query(query)
             query_str = query if isinstance(
                 query, str) else json.dumps(query, default=str)
             blobs = [] if blob_array is None else [
@@ -759,16 +635,12 @@ class Connector(object):
         """
         Execute a query, authenticating or renewing the shared session as needed.
 
-        If the server rejects the session before executing the query, renew the
-        session and retry the query once. With ApertureDB 0.20, renewal uses the
-        refresh token; if refresh is rejected, log in again with the configured
-        password or personal token. With ApertureDB 1.0, renewal logs in again
-        with the configured password, both shortly before ``token_lifetime``
-        runs out and when the server reports ``token_expired``. A configured
+        If the server rejects the token before executing the query, log in again
+        with the configured password or personal token and retry the query once. The SDK also
+        logs in again shortly before ``token_lifetime`` runs out. A configured
         signed token cannot be renewed, so its rejection raises
         ``UnauthenticatedException``. Permission errors and failures of explicit
-        Authenticate or RefreshToken queries are returned without this
-        automatic retry.
+        Authenticate queries are returned without this automatic retry.
 
         Args:
             q (json): native query to be sent
@@ -814,24 +686,6 @@ class Connector(object):
             logger.critical("Failed to query",
                             exc_info=True, stack_info=True)
             raise
-
-    def _renew_session(self, rejected_session=None, rejection=None):
-        count = 0
-        while count < RENEW_SESSION_MAX_ATTEMPTS:
-            try:
-                self._check_session_status(rejected_session, rejection)
-                break
-            except UnauthorizedException as e:
-                logger.warning(
-                    f"[Attempt {count + 1} of "
-                    f"{RENEW_SESSION_MAX_ATTEMPTS}] "
-                    "Failed to refresh token.",
-                    exc_info=True,
-                    stack_info=True)
-                count += 1
-                if count == RENEW_SESSION_MAX_ATTEMPTS:
-                    raise
-                time.sleep(RENEW_SESSION_RETRY_INTERVAL_SEC)
 
     def clone(self) -> Connector:
         """

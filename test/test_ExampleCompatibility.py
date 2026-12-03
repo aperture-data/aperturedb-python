@@ -9,8 +9,6 @@ from typing import List, Tuple
 import unittest
 from unittest.mock import patch
 
-from aperturedb.ServerCompatibility import hello_version
-
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 
 
@@ -24,7 +22,7 @@ def definitions(name, wanted, namespace):
 
 
 def generator(name, class_name):
-    namespace = dict(negotiated_hello_version=hello_version, List=List, Tuple=Tuple,
+    namespace = dict(List=List, Tuple=Tuple,
                      PyTorchData=object, TensorFlowData=object, KaggleData=object,
                      pd=SimpleNamespace(DataFrame=object),
                      image_to_bytes=lambda _: b'image', np_arr_img_to_bytes=lambda _: b'image',
@@ -37,24 +35,15 @@ def generator(name, class_name):
 
 class ExampleCompatibilityTests(unittest.TestCase):
     def check_classes(self, data, expected):
-        for version in (1, 2):
-            data.configure_server(SimpleNamespace(hello_version=version))
-            query, blobs = data.generate_query(0)
-            self.assertEqual(blobs, [b'image'])
-            seen = set()
-            for command in query:
-                name, parameters = next(iter(command.items()))
-                if name in expected:
-                    seen.add(name)
-                    if version == 2:
-                        self.assertEqual(parameters['class'], expected[name])
-                    else:
-                        self.assertNotIn('class', parameters)
-            self.assertEqual(seen, set(expected))
-        data.set_hello_version(2)
-        self.assertEqual(data.hello_version, 2)
-        with self.assertRaises(ValueError):
-            data.configure_server(hello_version=3)
+        query, blobs = data.generate_query(0)
+        self.assertEqual(blobs, [b'image'])
+        seen = set()
+        for command in query:
+            name, parameters = next(iter(command.items()))
+            if name in expected:
+                seen.add(name)
+                self.assertEqual(parameters['class'], expected[name])
+        self.assertEqual(seen, set(expected))
 
     def test_coco_image_box_polygon_classes(self):
         data = generator('CocoDataPyTorch.py', 'CocoDataPyTorch')
@@ -89,22 +78,13 @@ class ExampleCompatibilityTests(unittest.TestCase):
         data.train_len = 1
         self.check_classes(data, {'AddImage': 'Cifar10Image'})
 
-    def test_model_example_binds_query_generation_to_client(self):
-        tree = ast.parse(
-            (EXAMPLES / 'loading_with_models/add_video_model.py').read_text())
-        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-                 and isinstance(node.func, ast.Name) and node.func.id == 'generate_add_query']
-        self.assertEqual(len(calls), 2)
-        self.assertTrue(
-            all(any(keyword.arg == 'client' for keyword in call.keywords) for call in calls))
-
     def test_http_example_uses_typed_classes_and_publishes_only_complete_downloads(self):
         namespace = definitions('rest_api/rest_api.py', {'add_image', 'download_image'},
                                 dict(Path=Path, tempfile=tempfile, json=json))
 
         class Client:
-            def __init__(self, version, fail=False):
-                self.hello_version, self.fail, self.calls = version, fail, []
+            def __init__(self, fail=False):
+                self.fail, self.calls = fail, []
 
             def check_status(self, _):
                 return 0
@@ -123,21 +103,22 @@ class ExampleCompatibilityTests(unittest.TestCase):
                         raise ConnectionError('Missing closing MIME boundary')
                 yield SimpleNamespace(json=[{'FindImage': {'status': 0}}], blobs=blobs())
 
-        for version in (1, 2):
-            with tempfile.TemporaryDirectory() as root, patch('builtins.print'):
-                root = Path(root)
-                source = root / 'source.png'
-                source.write_bytes(b'image')
-                client = Client(version)
-                namespace['add_image'](
-                    client, source, 'id', 'RestExampleImage')
-                add = client.calls[-1][0][0]['AddImage']
-                self.assertEqual('class' in add, version == 2)
-                paths = namespace['download_image'](
-                    client, 'id', 'RestExampleImage', root / 'out')
-                self.assertEqual(paths[0].read_bytes(), b'rawimage')
-                failing = Client(version, fail=True)
-                with self.assertRaises(ConnectionError):
-                    namespace['download_image'](
-                        failing, 'id', 'RestExampleImage', root / 'failed')
-                self.assertEqual(list((root / 'failed').iterdir()), [])
+        with tempfile.TemporaryDirectory() as root, patch('builtins.print'):
+            root = Path(root)
+            source = root / 'source.png'
+            source.write_bytes(b'image')
+            client = Client()
+            namespace['add_image'](
+                client, source, 'id', 'RestExampleImage')
+            add = client.calls[-1][0][0]['AddImage']
+            self.assertEqual(add['class'], 'RestExampleImage')
+            paths = namespace['download_image'](
+                client, 'id', 'RestExampleImage', root / 'out')
+            find = client.calls[-1][0][0]['FindImage']
+            self.assertEqual(find['with_class'], 'RestExampleImage')
+            self.assertEqual(paths[0].read_bytes(), b'rawimage')
+            failing = Client(fail=True)
+            with self.assertRaises(ConnectionError):
+                namespace['download_image'](
+                    failing, 'id', 'RestExampleImage', root / 'failed')
+            self.assertEqual(list((root / 'failed').iterdir()), [])

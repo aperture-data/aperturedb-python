@@ -61,102 +61,54 @@ class TestUtils():
         assert censored[0]["RefreshToken"]["session_token"] == "adbs_long...test"
 
 
+def typed_schema(name_property, since_property):
+    """A GetSchema reply with one entity class and two same-named connections."""
+    return {
+        "nodes": [
+            {"type": "entity", "class": "Person", "matched": 10,
+             "properties": {"name": name_property}},
+            {"type": "image", "class": "Person", "matched": 2,
+             "properties": {}},
+        ],
+        "edges": [
+            {"class": {"src": "Person", "connection": "Knows", "dst": "Person"},
+             "target": {"src": "entity", "dst": "entity"}, "matched": 5,
+             "properties": {"since": since_property}},
+            {"class": {"src": "Person", "connection": "Knows", "dst": "Person"},
+             "target": {"src": "entity", "dst": "image"}, "matched": 3,
+             "properties": {}},
+        ],
+    }
+
+
 class TestUtilsSummaryNormalization():
 
-    def test_summary_normalization(self):
+    def test_summary_lists_typed_classes_and_connections(self, capsys):
         # We don't use the 'utils' fixture because it requires a live DB connection
-        mock_connector = MagicMock()
-        utils = Utils(mock_connector)
-
-        mock_schema = {
-            "entities": {
-                "returned": 1,
-                "classes": {
-                    "Person": {
-                        "matched": 10,
-                        "properties": {
-                            "name": [10, True, "string"]
-                        }
-                    }
-                }
-            },
-            "connections": {
-                "returned": 3,
-                "classes": {
-                    "Knows": {
-                        "matched": 5,
-                        "properties": {},
-                        "src": "Person",
-                        "dst": "Person"
-                    },
-                    "Likes": {
-                        "Likes_1": {
-                            "matched": 3,
-                            "properties": {},
-                            "src": "Person",
-                            "dst": "Movie"
-                        },
-                        "Likes_2": {
-                            "matched": 4,
-                            "properties": {},
-                            "src": "Person",
-                            "dst": "Book"
-                        }
-                    },
-                    "Owns": [
-                        {
-                            "matched": 2,
-                            "properties": {},
-                            "src": "Person",
-                            "dst": "Car"
-                        }
-                    ]
-                }
-            }
-        }
+        utils = Utils(MagicMock())
         mock_status = json.dumps(
             [{"GetStatus": {"version": "1.0", "status": "OK", "info": ""}}])
-
-        with patch.object(utils, 'get_schema', return_value=mock_schema), \
+        with patch.object(utils, 'get_schema', return_value=typed_schema(
+                [10, True, "string"], [4, False, "date"])), \
                 patch.object(utils, 'status', return_value=mock_status):
-            # should not raise
             utils.summary()
+        output = capsys.readouterr().out
+        assert "entity:Person" in output and "image:Person" in output
+        assert "entity:Person ====> entity:Person" in output
+        assert "entity:Person ====> image:Person" in output
 
     def test_summary_property_object_form(self, capsys):
-        mock_connector = MagicMock()
-        utils = Utils(mock_connector)
-
-        mock_schema = {
-            "entities": {
-                "returned": 1,
-                "classes": {
-                    "Person": {
-                        "matched": 10,
-                        "properties": {
-                            "name": {"count": 10, "type": "string"},
-                            "id": {"count": 10, "type": "number"}
-                        }
-                    }
-                }
-            },
-            "connections": {
-                "returned": 1,
-                "classes": {
-                    "Knows": [{
-                        "matched": 5,
-                        "properties": {"since": {"count": 4, "type": "date"}},
-                        "src": "Person",
-                        "dst": "Person"
-                    }]
-                }
-            }
-        }
+        utils = Utils(MagicMock())
+        schema = typed_schema({"count": 10, "type": "string"},
+                              {"count": 4, "type": "date"})
+        schema["nodes"][0]["properties"]["id"] = {
+            "count": 10, "type": "number"}
         mock_status = json.dumps(
             [{"GetStatus": {"version": "1.0", "status": "OK", "info": ""}}])
         indexes = [{"target": "entity", "class": "Person", "property": "name",
                     "kind": "ordered", "params": {}}]
 
-        with patch.object(utils, 'get_schema', return_value=mock_schema), \
+        with patch.object(utils, 'get_schema', return_value=schema), \
                 patch.object(utils, 'status', return_value=mock_status), \
                 patch.object(utils, 'get_indexes', return_value=indexes) as get_indexes:
             utils.summary()
@@ -231,13 +183,13 @@ class TestUtilsResponseShapes():
 
 class TestUtilsIndexCleanup():
 
-    def test_remove_all_indexes_preserves_only_builtin_definitions(self):
+    def test_remove_all_indexes_removes_every_definition(self):
         utils = Utils(MagicMock())
-        builtin = {"target": "entity", "class": "_DescriptorSet",
-                   "property": "_name", "kind": "ordered"}
-        custom = {**builtin, "kind": "trigram"}
-        connection = {**builtin, "target": "connection"}
-        indexes = [builtin, custom, connection]
+        entity = {"target": "entity", "class": "Person",
+                  "property": "name", "kind": "ordered"}
+        vector = {"target": "descriptor", "class": "Faces",
+                  "property": "_blob", "kind": "hnsw"}
+        indexes = [entity, vector]
 
         def execute(query):
             for command in query:
@@ -248,38 +200,31 @@ class TestUtilsIndexCleanup():
                 patch.object(utils, 'execute', side_effect=execute) as query:
             assert utils.remove_all_indexes()
 
-        assert indexes == [builtin]
+        assert indexes == []
         query.assert_called_once_with([
-            {"RemoveIndex": custom}, {"RemoveIndex": connection}])
+            {"RemoveIndex": entity}, {"RemoveIndex": vector}])
 
-    def test_cleanup_detects_remaining_custom_index(self):
+    def test_cleanup_detects_remaining_index(self):
         utils = Utils(MagicMock())
-        index = {"target": "entity", "class": "_DescriptorSet",
-                 "property": "_name", "kind": "trigram"}
+        index = {"target": "entity", "class": "Person",
+                 "property": "name", "kind": "trigram"}
         with patch.object(utils, 'get_indexes', return_value=[index]), \
                 patch.object(utils, 'execute', return_value=([], [])):
             assert not utils.remove_all_indexes()
 
-    def test_descriptor_cleanup_removes_custom_kind(self):
+    def test_descriptor_cleanup_removes_each_vector_class(self):
         utils = Utils(MagicMock())
-        builtin = {"target": "entity", "class": "_Descriptor",
-                   "property": "_set_name", "kind": "ordered"}
-        custom = {**builtin, "kind": "trigram"}
-        with patch.object(utils, 'get_indexes', return_value=[builtin, custom]), \
-                patch.object(utils, '_remove_index', return_value=True) as remove, \
-                patch.object(utils, 'remove_connections', return_value=True), \
-                patch.object(utils, 'remove_entities', return_value=True), \
-                patch.object(utils, 'get_descriptorset_list', return_value=[]):
-            utils.remove_all_descriptorsets()
-        remove.assert_called_once_with(
-            "entity", "_Descriptor", "_set_name", "trigram")
+        with patch.object(utils, 'get_descriptorset_list', return_value=["Faces", "Text"]), \
+                patch.object(utils, 'remove_descriptorset', return_value=True) as remove:
+            assert utils.remove_all_descriptorsets()
+        assert [call.args for call in remove.call_args_list] == [
+            ("Faces",), ("Text",)]
 
 
 @pytest.mark.parametrize("property_form", ["array", "object"])
-@pytest.mark.parametrize("connection_form", ["single", "list", "mapping"])
 @pytest.mark.parametrize("consumer", ["summary", "visualize_schema"])
 def test_schema_consumers_support_both_property_forms(
-        property_form, connection_form, consumer, capsys):
+        property_form, consumer, capsys):
     if consumer == "visualize_schema":
         pytest.importorskip("graphviz")
     utils = Utils(MagicMock())
@@ -289,17 +234,7 @@ def test_schema_consumers_support_both_property_forms(
     else:
         name = {"count": 10, "type": "string"}
         since = {"count": 4, "type": "date"}
-    connection = {"matched": 5, "src": "Person", "dst": "Person",
-                  "properties": {"since": since}}
-    if connection_form == "list":
-        connection = [connection]
-    elif connection_form == "mapping":
-        connection = {"Knows_1": connection}
-    schema = {
-        "entities": {"returned": 1, "classes": {
-            "Person": {"matched": 10, "properties": {"name": name}}}},
-        "connections": {"returned": 1, "classes": {"Knows": connection}},
-    }
+    schema = typed_schema(name, since)
     requests = []
 
     def execute(query):
@@ -311,7 +246,7 @@ def test_schema_consumers_support_both_property_forms(
             "name": [{"kind": "ordered", "params": {}}]}}}}}], []
 
     status = json.dumps([{"GetStatus": {
-        "version": "0.19.14", "status": 0, "info": ""}}])
+        "version": "1.0.0", "status": 0, "info": ""}}])
     with patch.object(utils, 'execute', side_effect=execute), \
             patch.object(utils, 'status', return_value=status):
         result = getattr(utils, consumer)()
@@ -324,33 +259,34 @@ def test_schema_consumers_support_both_property_forms(
     else:
         assert "Indexed, string" in result.source
         assert "Unindexed, date" in result.source
-        assert "Person:Knows -> Person" in result.source
+        assert "Knows" in result.source
+        # Typed classes use generated node IDs: entity:Person is node0.
+        assert "node0:connection0 -> node0" in result.source
+        assert "node0:connection1 -> node1" in result.source
     assert requests.count([{"GetSchema": {}}]) == 1
     assert requests.count([{"GetIndexes": {}}]) == (property_form == "object")
 
 
-@pytest.mark.parametrize("target", ["entity", "connection"])
-def test_index_requests_use_current_selectors_and_explicit_kind(target):
+def test_index_requests_use_current_selectors_and_explicit_kind():
     utils = Utils(MagicMock())
-    params = {"target": target, "class": "Person",
+    params = {"target": "entity", "class": "Person",
               "property": "name", "kind": "ordered"}
     with patch.object(utils, 'get_indexes', return_value=[]), \
             patch.object(utils, 'execute', return_value=([], [])) as execute:
-        assert getattr(utils, f"create_{target}_index")("Person", "name")
-        assert getattr(utils, f"remove_{target}_index")("Person", "name")
+        assert utils.create_entity_index("Person", "name")
+        assert utils.remove_entity_index("Person", "name")
     assert [call.args[0] for call in execute.call_args_list] == [
         [{"CreateIndex": params}], [{"RemoveIndex": params}]]
 
 
-@pytest.mark.parametrize("target", ["entity", "connection"])
-def test_create_index_accepts_an_existing_index(target):
+def test_create_index_accepts_an_existing_index():
     utils = Utils(MagicMock())
-    existing = [{"target": target, "class": "Person", "property": "name",
+    existing = [{"target": "entity", "class": "Person", "property": "name",
                  "kind": "ordered", "params": {}}]
     with patch.object(utils, 'get_indexes', return_value=existing) as get_indexes, \
             patch.object(utils, 'execute') as execute:
-        assert getattr(utils, f"create_{target}_index")("Person", "name")
-    get_indexes.assert_called_once_with(target, "Person", "name", "ordered")
+        assert utils.create_entity_index("Person", "name")
+    get_indexes.assert_called_once_with("entity", "Person", "name", "ordered")
     execute.assert_not_called()
 
 
@@ -369,9 +305,9 @@ def test_create_index_reports_other_failures():
 
 
 @pytest.mark.parametrize("schema", [
-    {"entities": {"returned": 1, "classes": {"Person": {"matched": 1, "properties": None}}},
-     "connections": None},
-    {"entities": None, "connections": None},
+    {"nodes": [{"type": "entity", "class": "Person", "matched": 1, "properties": None}],
+     "edges": None},
+    {"nodes": None, "edges": None},
 ], ids=["no connections", "no classes"])
 def test_visualize_schema_without_classes_of_a_kind(schema):
     pytest.importorskip("graphviz")
@@ -383,11 +319,11 @@ def test_visualize_schema_without_classes_of_a_kind(schema):
         return [{"GetIndexes": {"indexes": {}}}], []
 
     status = json.dumps([{"GetStatus": {
-        "version": "0.20.0", "status": 0, "info": ""}}])
+        "version": "1.0.0", "status": 0, "info": ""}}])
     with patch.object(utils, 'execute', side_effect=execute), \
             patch.object(utils, 'status', return_value=status):
         result = utils.visualize_schema()
-    assert ("Person" in result.source) == (schema["entities"] is not None)
+    assert ("Person" in result.source) == (schema["nodes"] is not None)
 
 
 @pytest.mark.parametrize("method, command", [

@@ -32,7 +32,6 @@ def store():
     result.embedding_function = LocalEmbeddings()
     result.dimensions = 3
     result.descriptor_class = 'Recipes'
-    result._modern = True
     result.batch_size = 2
     result.connection = SimpleNamespace(hello_version=2)
     result._execute = Mock(return_value=([], []))

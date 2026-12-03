@@ -80,7 +80,7 @@ def deserialize_record(record):
     return deserialized
 
 
-def persist_metadata(dataset: mlc.Dataset, url: str, client=None, hello_version=None) -> Tuple[List[dict], List[bytes]]:
+def persist_metadata(dataset: mlc.Dataset, url: str) -> Tuple[List[dict], List[bytes]]:
     """
     Persist the metadata of a croissant dataset into ApertureDB.
     """
@@ -95,8 +95,7 @@ def persist_metadata(dataset: mlc.Dataset, url: str, client=None, hello_version=
             uuid=rs.uuid,
         ) for rs in dataset.metadata.record_sets]
     )
-    q, b, _ = generate_add_query(
-        ds, client=client, hello_version=hello_version)
+    q, b, _ = generate_add_query(ds)
 
     return q, b
 
@@ -117,7 +116,7 @@ def try_parse(value: str) -> Any:
     return parsed
 
 
-def dict_to_query(row_dict, name: str, flatten_json: bool, hello_version: int = 1) -> Any:
+def dict_to_query(row_dict, name: str, flatten_json: bool) -> Any:
     literals = {}
     subitems = {}
     known_image_blobs = {}
@@ -198,7 +197,7 @@ def dict_to_query(row_dict, name: str, flatten_json: bool, hello_version: int = 
     for key in subitems:
         for item in subitems[key]:
             subitem_query, blobs = dict_to_query(
-                item, f"{name}.{key}", flatten_json, hello_version)
+                item, f"{name}.{key}", flatten_json)
             subitem_query[0][list(subitem_query[0].keys())[-1]]["connect"] = {
                 "ref": 1,
                 "class": key,
@@ -210,7 +209,7 @@ def dict_to_query(row_dict, name: str, flatten_json: bool, hello_version: int = 
     blobs = []
     for blob in known_image_blobs:
         image_query = QueryBuilder.add_command(ObjectType.IMAGE, {
-            **({"class": name + ".image"} if hello_version >= 2 else {}),
+            "class": name + ".image",
             "properties": {CLASS_PROPERTY_NAME: literals[CLASS_PROPERTY_NAME] + "." + "image"},
             "connect": {
                 "ref": 1,
@@ -223,7 +222,7 @@ def dict_to_query(row_dict, name: str, flatten_json: bool, hello_version: int = 
 
     for blob in unknown_blobs:
         blob_query = QueryBuilder.add_command(ObjectType.BLOB, {
-            **({"class": name + ".blob"} if hello_version >= 2 else {}),
+            "class": name + ".blob",
             "properties": {CLASS_PROPERTY_NAME: literals[CLASS_PROPERTY_NAME] + "." + "blob"},
             "connect": {
                 "ref": 1,
@@ -244,9 +243,7 @@ class MLCroissantRecordSet(Subscriptable):
             name: str,
             flatten_json: bool,
             sample_count: int = 0,
-            uuid: str = None,
-            hello_version: int = 1):
-        self.hello_version = hello_version
+            uuid: str = None):
         self.record_set = record_set
         self.uuid = uuid
         samples = []
@@ -273,7 +270,7 @@ class MLCroissantRecordSet(Subscriptable):
             })
 
         q, blobs = dict_to_query(
-            row_dict, self.name, self.flatten_json, self.hello_version)
+            row_dict, self.name, self.flatten_json)
         indexes_to_create = []
         for command in q:
             cmd = list(command.keys())[-1]
@@ -294,6 +291,3 @@ class MLCroissantRecordSet(Subscriptable):
 
     def __len__(self):
         return len(self.samples)
-
-    def set_hello_version(self, version):
-        self.hello_version = version

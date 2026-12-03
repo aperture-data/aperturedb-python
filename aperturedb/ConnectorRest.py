@@ -29,20 +29,15 @@ from dataclasses import replace
 import os
 import requests
 import time
-import json
 import logging
 
 from typing import Optional
-try:
-    import pybase64 as base64
-except ImportError:
-    import base64
 
-from aperturedb.Connector import Connector
+from aperturedb.Connector import Connector, SERVER_REQUIREMENT
 from aperturedb.Configuration import Configuration
 from aperturedb._query_wire import (
     BufferedInput, ProtocolError, HELLO_VERSION, HELLO_HEADER,
-    LEGACY_HELLO_VERSION, CHUNK_SIZE, buffered_response, multipart_response)
+    CHUNK_SIZE, multipart_response)
 from requests.adapters import HTTPAdapter
 import ssl
 
@@ -160,10 +155,10 @@ class ConnectorRest(Connector):
 
         return BufferedInput(receive)
 
-    def _post(self, query_str, blobs, version, authenticate=True):
+    def _post(self, query_str, blobs, authenticate=True):
         if getattr(self, 'http_session', None) is None:
             self._init_session()
-        headers = {HELLO_HEADER: str(version)}
+        headers = {HELLO_HEADER: str(HELLO_VERSION)}
         session = self.shared_data.session
         if authenticate and session is not None:
             headers['Authorization'] = "Bearer " + session.session_token
@@ -188,33 +183,17 @@ class ConnectorRest(Connector):
         if response.status_code != 200:
             raise ProtocolError(
                 f"HTTP query was rejected with status {response.status_code}")
-        header = response.headers.get(HELLO_HEADER)
-        source = self._http_input(response)
-        limit = self._message_limit()
-        if header == str(HELLO_VERSION):
-            self._hello_version = HELLO_VERSION
-            return multipart_response(
-                source, response.headers.get('Content-Type', ''), limit, finished)
-        if header not in (None, str(LEGACY_HELLO_VERSION)):
-            raise ProtocolError("Unsupported HTTP hello version")
-        # 0.20 gateways have no hello header. Only a valid legacy envelope
-        # identifies that protocol; HTML/proxy errors never trigger fallback.
-        try:
-            envelope = json.loads(source.all(limit))
-            if not isinstance(envelope, dict) or not {'json', 'blobs'} <= envelope.keys():
-                raise ValueError("Not a legacy response envelope")
-            if not isinstance(envelope['json'], (dict, list)) or not isinstance(envelope['blobs'], list):
-                raise ValueError("Invalid legacy response envelope")
-            blobs = [base64.b64decode(blob, validate=True)
-                     for blob in envelope['blobs']]
-        except (TypeError, ValueError, UnicodeError) as error:
+        if response.headers.get(HELLO_HEADER) != str(HELLO_VERSION):
             raise ProtocolError(
-                "Invalid legacy HTTP query response") from error
-        self._hello_version = LEGACY_HELLO_VERSION
-        return buffered_response(envelope['json'], blobs, finished)
+                f"HTTP gateway did not accept hello version {HELLO_VERSION}. "
+                f"{SERVER_REQUIREMENT}")
+        self._hello_version = HELLO_VERSION
+        content_type = response.headers.get('Content-Type', '')
+        return multipart_response(self._http_input(response), content_type,
+                                  self._message_limit(), finished)
 
     def _start_query_response(self, query_str, blobs, release):
-        response = self._post(query_str, blobs, self._hello_version)
+        response = self._post(query_str, blobs)
         try:
             return self._read_http_response(response, release)
         except BaseException:
@@ -222,10 +201,10 @@ class ConnectorRest(Connector):
             raise
 
     def _connect(self):
-        # A harmless empty query discovers HTTP hello support before helpers
-        # choose version-specific command forms. It never authenticates or
-        # performs database writes, and its result is discarded.
-        response = self._post('[]', [], HELLO_VERSION, authenticate=False)
+        # A harmless empty query checks that the gateway accepts hello version
+        # 2. It never authenticates or performs database writes, and its result
+        # is discarded.
+        response = self._post('[]', [], authenticate=False)
         try:
             stream = self._read_http_response(response, lambda _: None)
             with stream:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 from typing import Iterable, Optional, Union
-from aperturedb.ServerCompatibility import typed_server, vector_index
+from aperturedb.ServerCompatibility import vector_index
 
 logger = logging.getLogger(__name__)
 
@@ -44,41 +44,16 @@ def select_engine(configured) -> Optional[str]:
     return None
 
 
-def descriptorset_engine(client, set_name: str) -> Optional[str]:
-    """
-    The configured engine a search of ``set_name`` would use by default, or None
-    when the set cannot be read. Searches then omit ``engine`` and report the
-    server's own error.
-    """
-    try:
-        if typed_server(client):
-            return dict(ENGINE_ORDER)[vector_index(client, set_name)["kind"]]
-        response, _ = client.query(
-            [{"FindDescriptorSet": {"with_name": set_name, "engines": True}}])
-        entities = response[0]["FindDescriptorSet"].get("entities") or []
-    except Exception as e:
-        logger.debug(f"Cannot read engines of descriptor set {set_name}: {e}")
-        return None
-    return select_engine(entities[0].get("_engines")) if entities else None
-
-
-def knn_options(max_exact_scan=None, filtered_knn=None, *, typed=True):
+def knn_options(max_exact_scan=None, filtered_knn=None):
     """Serialize explicit per-search options, including zero and false."""
-    if max_exact_scan is not None and not typed:
-        raise ValueError("max_exact_scan requires ApertureDB 1.0 or later")
     return {key: value for key, value in (("max_exact_scan", max_exact_scan),
                                           ("filtered_knn", filtered_knn)) if value is not None}
 
 
 def descriptor_search(client, class_name, engine=None, metric=None, *,
                       max_exact_scan=None, filtered_knn=None):
-    """Build a scoped search selector for either supported server API."""
-    typed = typed_server(client)
-    options = knn_options(max_exact_scan, filtered_knn, typed=typed)
-    if not typed:
-        selected = engine or descriptorset_engine(client, class_name)
-        return {"set": class_name, **({"engine": selected} if selected else {}),
-                **({"metric": metric} if metric else {}), **options}
+    """Build a search selector from the class's native vector index."""
+    options = knn_options(max_exact_scan, filtered_knn)
     definition = vector_index(client, class_name, engine, metric)
     selected = dict(ENGINE_ORDER)[definition["kind"]]
     metrics = definition["params"]["metric"]

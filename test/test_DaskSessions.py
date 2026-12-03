@@ -13,8 +13,7 @@ class RejectedSessionLoader(ParallelLoader):
         super().__init__(client, dry_run=dry_run)
         # Each worker encounters a rejected session before its first write.
         self.client.shared_data.session = replace(
-            self.client.shared_data.session,
-            session_token="rejected-session", refresh_token="rejected-refresh")
+            self.client.shared_data.session, session_token="rejected-session")
 
 
 @pytest.mark.dask

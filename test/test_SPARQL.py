@@ -35,7 +35,7 @@ def load_cookbook(utils: Utils, db):
     original_dir = os.getcwd()
     os.chdir(temp_dir)
 
-    # Keep the legacy-server fixture stable as Cookbook migrates to native classes.
+    # Pin the Cookbook script so the fixture stays stable.
     file_url = "https://raw.githubusercontent.com/aperture-data/Cookbook/9be3b1123c60f4251572511c405692d626b7e8e2/scripts/convert_ingredients_adb_csv.py"
     file_path = Path("convert_ingredients_adb_csv.py")
 

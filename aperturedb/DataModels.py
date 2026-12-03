@@ -18,7 +18,7 @@ class IdentityDataModel(BaseModel):
     # Change as per the docs for the error
     # https://docs.pydantic.dev/dev-v2/usage/errors/#model-field-overridden
     type: ClassVar[ObjectType] = ObjectType.ENTITY
-    # Explicit override for the application class of a model on server 1.0.
+    # Explicit override for the application class of a model.
     # Without an override the Python model class name is used.
     class_name: ClassVar[Optional[str]] = None
 

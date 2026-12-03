@@ -83,7 +83,7 @@ class ApertureDBTensorFlowDataset:
             if name in allowed_find_commands and i != self.command_idx:
                 self.query[i][name]["blobs"] = False
 
-        self._paging = DatasetPaging(self.client, self.query, self.command_idx,
+        self._paging = DatasetPaging(self.query, self.command_idx,
                                      self.command_name, self.batch_size)
         self.query[self.command_idx][self.command_name]["blobs"] = False
 
