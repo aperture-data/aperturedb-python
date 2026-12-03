@@ -110,7 +110,8 @@ def schema_for_display(schema):
     Public get_schema() continues to return the server's original response.
     Type-qualified labels keep identically named application classes distinct.
     """
-    if not isinstance(schema.get("nodes"), list):
+    # A 1.0 schema has nodes and edges, which are null when there are no classes.
+    if "nodes" not in schema and "edges" not in schema:
         return schema
     result = deepcopy(schema)
     entities = {}

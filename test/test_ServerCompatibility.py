@@ -286,3 +286,11 @@ def test_remove_all_native_objects_uses_valid_selectors_atomically(remaining, su
             patch.object(utils, "execute", side_effect=validate_deletions) as run:
         assert utils.remove_all_objects() is success
     run.assert_called_once()
+
+
+def test_schema_display_accepts_a_typed_schema_without_classes():
+    displayed = schema_for_display({"status": 0, "nodes": None, "edges": None})
+    assert displayed["entities"] == {"returned": 0, "classes": {}}
+    assert displayed["connections"] == {"returned": 0, "classes": {}}
+    legacy = {"entities": None, "connections": None}
+    assert schema_for_display(legacy) is legacy
