@@ -163,8 +163,7 @@ function setupExample() {
             const auth = check(await run([{ Authenticate: {
                 username: document.getElementById('username').value,
                 password: document.getElementById('password').value } }]));
-            // ApertureDB 1.0 returns a signed token; 0.20 returns a session token.
-            token = version === 2 ? auth[0].Authenticate.token : auth[0].Authenticate.session_token;
+            token = auth[0].Authenticate.token ?? auth[0].Authenticate.session_token;
             show('Connected.');
             form.querySelector('button').disabled = false;
             await listImages();

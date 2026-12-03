@@ -85,7 +85,7 @@ class ConnectorRest(Connector):
         token (str): Token to use while connecting to the database.
         use_ssl (bool): Use SSL to encrypt communication with the database.
         key (str): Aperture Key, configuration as a deflated compressed string
-        token_lifetime (int): Seconds each token from a password login stays
+        token_lifetime (int): Seconds each token from a password or personal-token login stays
             valid; see `Connector`.
     """
 

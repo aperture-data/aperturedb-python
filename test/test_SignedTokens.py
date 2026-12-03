@@ -183,10 +183,45 @@ def test_configured_token_is_sent_directly_and_never_renewed(
     assert server.calls == [("FindEntity", "adbs_configured")] * 2
 
 
+@pytest.mark.parametrize("mode", ["query", "stream"])
+def test_personal_token_is_exchanged_and_can_renew(make, monkeypatch, mode):
+    client = make(user="alice", token="adbp_personal", token_lifetime=60)
+    server = FakeServer(monkeypatch, client, replies=[EXPIRED])
+    assert run(client, mode) == (SUCCESS, [])
+    assert server.logins == [
+        {"username": "alice", "token": "adbp_personal", "token_lifetime": 60}] * 2
+    assert server.calls == [
+        ("Authenticate", None), ("FindEntity", "adbs_1"),
+        ("Authenticate", None), ("FindEntity", "adbs_2")]
+    assert client.shared_data.session.session_token_ttl == 60
+
+
+def test_earlier_v2_session_response_can_refresh(make, monkeypatch):
+    client = make(token="adbp_personal")
+    calls = []
+
+    def answer(q, blobs=None, try_resume=True):
+        command = next(iter(q[0]))
+        calls.append(command)
+        if command == "FindEntity":
+            return (REJECTED if len(calls) == 2 else SUCCESS), []
+        if command == "Authenticate":
+            assert q[0][command] == {"token": "adbp_personal"}
+        else:
+            assert q[0][command] == {"refresh_token": "refresh"}
+        return [{command: {"status": 0, "session_token": "session",
+                           "refresh_token": "refresh", "session_token_expires_in": 60,
+                           "refresh_token_expires_in": 600}}], []
+
+    monkeypatch.setattr(client, "_query", answer)
+    assert client.query(QUERY) == (SUCCESS, [])
+    assert calls == ["Authenticate", "FindEntity", "RefreshToken", "FindEntity"]
+
+
 def test_configured_token_rejects_token_lifetime(make, monkeypatch):
     client = make(token="adbs_configured", token_lifetime=3600)
     server = FakeServer(monkeypatch, client)
-    with pytest.raises(ValueError, match="only to password login"):
+    with pytest.raises(ValueError, match="configured signed token keeps the lifetime"):
         client.query(QUERY)
     assert server.calls == []
 

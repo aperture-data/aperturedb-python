@@ -43,7 +43,8 @@ def test_user_change_recovers_before_local_expiry(db, user):
     client, name, _ = user
     old = client.shared_data.session
     assert old.valid()
-    execute(db, "UpdateUser", username=name, email="changed@example.test")
+    execute(db, "UpdateUser", username=name, password="ChangedPassword2!")
+    client.config.password = "ChangedPassword2!"
     execute(client, "AddEntity", **{"class": name})
     assert client.shared_data.session is not old
     result = execute(db, "FindEntity", with_class=name,
@@ -66,8 +67,8 @@ def test_role_change_applies_to_existing_connection(db, user):
 def test_configured_token_stops_after_user_change(db, user):
     # A signed token cannot be passed to Authenticate, so once the server
     # rejects a configured token the SDK cannot replace it.
-    if db.hello_version == 1:
-        pytest.skip("Signed tokens require ApertureDB 1.0")
+    if not db.shared_data.session.signed:
+        pytest.skip("This server issues refreshable sessions")
     _, name, _ = user
     token = execute(db, "Authenticate", username=name,
                     password="SdkSessionPassword1!")["token"]
@@ -75,7 +76,7 @@ def test_configured_token_stops_after_user_change(db, user):
         db.config, username=None, password="", token=token))
     try:
         execute(client, "AddEntity", **{"class": name})
-        execute(db, "UpdateUser", username=name, email="token@example.test")
+        execute(db, "UpdateUser", username=name, password="ChangedPassword2!")
         with pytest.raises(UnauthenticatedException):
             client.query([{"AddEntity": {"class": name}}])
         assert client.shared_data.session.session_token == token
@@ -100,7 +101,7 @@ def test_password_change_does_not_retry_write_with_old_credentials(db, user):
 
 
 def test_concurrent_clones_reauthenticate_once(db, user, monkeypatch):
-    client, name, _ = user
+    client, name, role = user
     clients = [client.clone() for _ in range(4)]
     calls = []
     ready = Barrier(len(clients))
@@ -115,7 +116,7 @@ def test_concurrent_clones_reauthenticate_once(db, user, monkeypatch):
                 return _original(q, *args, **kwargs)
 
             monkeypatch.setattr(clone, "_query", record)
-        execute(db, "UpdateUser", username=name, email="clones@example.test")
+        execute(db, "UpdateRole", name=role, objects={"update": False})
 
         def write(clone):
             ready.wait(timeout=10)
@@ -127,7 +128,7 @@ def test_concurrent_clones_reauthenticate_once(db, user, monkeypatch):
                 future.result(timeout=20)
         # 0.20 tries the refresh token first; 1.0 signed tokens have none.
         assert calls == (["RefreshToken", "Authenticate"]
-                         if db.hello_version == 1 else ["Authenticate"])
+                         if not db.shared_data.session.signed else ["Authenticate"])
         result = execute(db, "FindEntity", with_class=name,
                          results={"count": True})
         assert result["count"] == 1 + len(clients)

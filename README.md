@@ -70,11 +70,11 @@ If the server rejects a session before running a query, the SDK renews it and
 retries that query once. If credentials are rejected, the query raises an
 exception.
 
-With ApertureDB 1.0, a password login returns a signed token. Set
-`token_lifetime` (seconds) on the connector or `Configuration` to choose how
+With ApertureDB 1.0, a password or assigned personal token (`adbp_`) is exchanged for a
+signed token. Set `token_lifetime` (seconds) on the connector or `Configuration` to choose how
 long each token stays valid; without it, tokens never expire. The SDK
 signs in again shortly before the token expires, and when the server reports
-`token_expired`. A token you configure yourself is sent with every query as is;
+`token_expired`. A configured signed token (`adbs_`) is sent with every query as is;
 when it expires, queries raise `UnauthenticatedException` and you need a new
 token. ApertureDB 0.20 rejects `token_lifetime`.
 

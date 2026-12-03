@@ -47,7 +47,7 @@ from contextlib import contextmanager
 from aperturedb._query_wire import (
     BufferedInput, ProtocolError, QueryResponse, HELLO_VERSION,
     LEGACY_HELLO_VERSION, MAX_BLOBS, buffered_response, native_response)
-from aperturedb.Configuration import Configuration
+from aperturedb.Configuration import Configuration, PERSONAL_TOKEN_PREFIX
 from aperturedb.LoggingUtils import censor_tokens
 
 logger = logging.getLogger(__name__)
@@ -158,7 +158,7 @@ class Connector(object):
             Turn this off to reduce traffic on high-cost network connections.
         config (Configuration): Configuration object to use for connection.
         key (str): Aperture Key, configuration as a deflated compressed string
-        token_lifetime (int): Seconds each token from a password login stays
+        token_lifetime (int): Seconds each token from a password or personal-token login stays
             valid. Requires ApertureDB 1.0.0 or later; when unset, tokens never
             expire. The SDK logs in again shortly before the token expires, or
             when the server rejects it.
@@ -341,15 +341,41 @@ class Connector(object):
             raise Exception(
                 "Either password or token must be specified for authentication")
         lifetime = self._token_lifetime()
-        # The hello version tells which login the server expects.
         self._ensure_connection("Initial connection from authentication")
-        if self._hello_version == LEGACY_HELLO_VERSION:
+        legacy = self._hello_version == LEGACY_HELLO_VERSION
+        if legacy and lifetime is not None:
+            raise ValueError("token_lifetime requires ApertureDB 1.0.0 or later")
+        if not legacy and not password and not token.startswith(PERSONAL_TOKEN_PREFIX):
             if lifetime is not None:
                 raise ValueError(
-                    "token_lifetime requires ApertureDB 1.0.0 or later")
-            self._authenticate_session(user, password, token)
+                    "A configured signed token keeps the lifetime it was created with")
+            self.shared_data.session = Session(
+                token, None, None, None, time.time())
+            return
+
+        arguments = {"password": password} if password else {"token": token}
+        if user:
+            arguments["username"] = user
+        if lifetime is not None:
+            arguments["token_lifetime"] = lifetime
+
+        started = time.time()
+        info = self._send_authenticate(arguments)
+        if isinstance(info.get("token"), str) and info["token"]:
+            self.shared_data.session = Session(
+                info["token"], None, lifetime, None, started)
+        elif all(info.get(field) for field in (
+                "session_token", "refresh_token", "session_token_expires_in",
+                "refresh_token_expires_in")):
+            # Both the 0.20 transport and early 1.0 servers return this format.
+            self.shared_data.session = Session(
+                info["session_token"], info["refresh_token"],
+                info["session_token_expires_in"], info["refresh_token_expires_in"],
+                started)
         else:
-            self._authenticate_signed(user, password, token, lifetime)
+            raise Exception(
+                "Unexpected response from server upon authenticate request: " +
+                str(censor_tokens(info)))
 
     def _send_authenticate(self, arguments):
         # Authentication runs under the shared session lock. A transport
@@ -367,56 +393,6 @@ class Connector(object):
         if session_info["status"] != STATUS_OK:
             raise Exception(session_info["info"])
         return session_info
-
-    def _authenticate_session(self, user, password, token):
-        # ApertureDB 0.20: a session with a refresh token.
-        arguments = {}
-        if user is not None:
-            arguments["username"] = user
-
-        if password:
-            arguments["password"] = password
-        else:
-            arguments["token"] = token
-
-        session_info = self._send_authenticate(arguments)
-        self.shared_data.session = Session(
-            session_info["session_token"],
-            session_info["refresh_token"],
-            session_info["session_token_expires_in"],
-            session_info["refresh_token_expires_in"],
-            time.time())
-
-    def _authenticate_signed(self, user, password, token, lifetime):
-        # ApertureDB 1.0: a signed token, without a refresh token or expiry.
-        if not password:
-            if lifetime is not None:
-                raise ValueError(
-                    "token_lifetime applies only to password login; "
-                    "a configured token keeps the lifetime it was created with")
-            # Authenticate does not accept signed tokens: send it with queries.
-            self.shared_data.session = Session(
-                token, None, None, None, time.time())
-            return
-
-        arguments = {}
-        if user is not None:
-            arguments["username"] = user
-        arguments["password"] = password
-        if lifetime is not None:
-            arguments["token_lifetime"] = lifetime
-
-        # The server starts the lifetime when it receives the login, so
-        # timing from the request keeps the local estimate on the early side.
-        started = time.time()
-        session_info = self._send_authenticate(arguments)
-        signed_token = session_info.get("token")
-        if not isinstance(signed_token, str) or not signed_token:
-            raise Exception(
-                "Unexpected response from server upon authenticate request: " +
-                str(censor_tokens(session_info)))
-        self.shared_data.session = Session(
-            signed_token, None, lifetime, None, started)
 
     @staticmethod
     def _is_session_rejected(response):
@@ -450,7 +426,7 @@ class Connector(object):
                 # we waited for the lock or for a rejected query's response.
                 if not session.signed:
                     self._refresh_token()
-                elif self.config.password:
+                elif self.config.password or (self.token or "").startswith(PERSONAL_TOKEN_PREFIX):
                     # Signed tokens have no refresh token: log in again.
                     self._login_again()
                 else:
@@ -784,7 +760,7 @@ class Connector(object):
         password or personal token. With ApertureDB 1.0, renewal logs in again
         with the configured password, both shortly before ``token_lifetime``
         runs out and when the server reports ``token_expired``. A configured
-        token cannot be renewed, so its rejection raises
+        signed token cannot be renewed, so its rejection raises
         ``UnauthenticatedException``. Permission errors and failures of explicit
         Authenticate or RefreshToken queries are returned without this
         automatic retry.

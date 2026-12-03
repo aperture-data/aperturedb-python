@@ -41,7 +41,7 @@ class Configuration:
     user_keys: dict = None
     ca_cert: str = None
     verify_hostname: bool = True
-    # Seconds each token from a password login stays valid (ApertureDB 1.0+).
+    # Seconds each token from a password or personal-token login stays valid (ApertureDB 1.0+).
     # Not stored in keys.
     token_lifetime: int = None
 
