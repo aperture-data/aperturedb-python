@@ -35,7 +35,12 @@ from aperturedb.ImageDataCSV import ImageDataCSV
 from aperturedb.ConnectionDataCSV import ConnectionDataCSV
 
 
-def create_sample_csvs(base_dir):
+IMAGE_CLASS = "Photos"
+
+
+def create_sample_csvs(base_dir, typed):
+    # ApertureDB 1.0 (typed) connection headers name each endpoint's type and
+    # application class; ApertureDB 0.20 uses entity classes and _Image.
     # 1. Create a sample CSV for Entities (Persons)
     df_persons = pd.DataFrame({
         "EntityClass": ["Person", "Person"],
@@ -64,10 +69,12 @@ def create_sample_csvs(base_dir):
     df_images.to_csv(images_csv, index=False)
 
     # 3. Create a sample CSV for Connections (Person -> Image)
+    person = "entity:Person" if typed else "Person"
+    image = "image:" + IMAGE_CLASS if typed else "_Image"
     df_connections = pd.DataFrame({
         "ConnectionClass": ["HasImage", "HasImage"],
-        "Person@name": ["Alice", "Bob"],
-        "_Image@image_id": ["img1", "img2"],
+        person + "@name": ["Alice", "Bob"],
+        image + "@image_id": ["img1", "img2"],
         "connection_property": ["owns", "likes"]
     })
     connections_csv = os.path.join(base_dir, "connections.csv")
@@ -85,7 +92,8 @@ def main():
     loader = ParallelLoader(db)
 
     with tempfile.TemporaryDirectory() as temp_dir:
-        persons_csv, images_csv, connections_csv = create_sample_csvs(temp_dir)
+        persons_csv, images_csv, connections_csv = create_sample_csvs(
+            temp_dir, typed=db.hello_version >= 2)
 
         # 1. Load Entities
         print("Loading Entities...")
@@ -95,7 +103,8 @@ def main():
 
         # 2. Load Images
         print("Loading Images...")
-        image_loader = ImageDataCSV(images_csv)
+        # ApertureDB 1.0 stores images in an application class.
+        image_loader = ImageDataCSV(images_csv, class_name=IMAGE_CLASS)
         loader.ingest(image_loader)
 
         # 3. Load Connections
