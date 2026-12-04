@@ -88,7 +88,8 @@ class TestBadResponses():
                 port = dbinfo.DB_TCP_PORT,
                 user = dbinfo.DB_USER,
                 password = dbinfo.DB_PASSWORD,
-                use_ssl = True)
+                use_ssl = True,
+                ca_cert = dbinfo.CA_CERT)
             db.query([{
                 "FindImage": {
                     "limit": 5,
