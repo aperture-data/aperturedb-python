@@ -131,7 +131,8 @@ def test_upgrade_replaces_cached_legacy_pair(connector, monkeypatch, expired, pe
             return {"status": -1, "info": "JSON Command 1: [RefreshToken]: Unknown command."}, []
         if command == "Authenticate":
             assert not try_resume
-            expected = {"token": "adbp_personal"} if personal else {"password": "password"}
+            expected = {"token": "adbp_personal"} if personal else {
+                "password": "password"}
             assert q[0][command] == {"username": "alice", **expected}
             return [{"Authenticate": {"status": 0, "token": "adbs_new"}}], []
         if connector.shared_data.session.session_token == "old":

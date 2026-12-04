@@ -215,7 +215,8 @@ def test_earlier_v2_session_response_can_refresh(make, monkeypatch):
 
     monkeypatch.setattr(client, "_query", answer)
     assert client.query(QUERY) == (SUCCESS, [])
-    assert calls == ["Authenticate", "FindEntity", "RefreshToken", "FindEntity"]
+    assert calls == ["Authenticate", "FindEntity",
+                     "RefreshToken", "FindEntity"]
 
 
 def test_configured_token_rejects_token_lifetime(make, monkeypatch):

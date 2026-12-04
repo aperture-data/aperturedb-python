@@ -344,7 +344,8 @@ class Connector(object):
         self._ensure_connection("Initial connection from authentication")
         legacy = self._hello_version == LEGACY_HELLO_VERSION
         if legacy and lifetime is not None:
-            raise ValueError("token_lifetime requires ApertureDB 1.0.0 or later")
+            raise ValueError(
+                "token_lifetime requires ApertureDB 1.0.0 or later")
         if not legacy and not password and not token.startswith(PERSONAL_TOKEN_PREFIX):
             if lifetime is not None:
                 raise ValueError(

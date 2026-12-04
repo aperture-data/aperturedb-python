@@ -42,7 +42,8 @@ def test_token_only_json_and_saved_profile(monkeypatch, tmp_path, token, lifetim
         assert config.token == token
         assert config.username is None and config.password is None
         path = tmp_path / "adb.json"
-        monkeypatch.setattr(configure, "_config_file_path", lambda as_global: path)
+        monkeypatch.setattr(configure, "_config_file_path",
+                            lambda as_global: path)
         CommonLibrary._store_config(config, "saved")
         profiles, active = configure.get_configurations(path)
         assert active == "saved"
@@ -55,5 +56,6 @@ def test_token_only_json_and_saved_profile(monkeypatch, tmp_path, token, lifetim
 
 def test_invalid_configuration_message_keeps_credentials_private():
     with pytest.raises(AssertionError, match="host is required") as failure:
-        CommonLibrary._create_configuration_from_json({"token": "adbs_private"})
+        CommonLibrary._create_configuration_from_json(
+            {"token": "adbs_private"})
     assert "adbs_private" not in str(failure.value)
