@@ -5,7 +5,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
 cd "${SCRIPT_DIR}"
 : "${RUNNER_NAME:?Set a unique runner name}"
-REPOSITORY=${1:-aperturedata/aperturedb-python-tests:latest}
 stack="${RUNNER_NAME}_sdk_compat"
 
 qualification="$SCRIPT_DIR/../qualification"
@@ -48,4 +47,4 @@ docker run --rm \
     -e KAGGLE_key=dummy \
     --workdir /aperturedata/test \
     --entrypoint python3 \
-    "$REPOSITORY" run_compatibility.py
+    aperturedata/aperturedb-python-tests:latest run_compatibility.py

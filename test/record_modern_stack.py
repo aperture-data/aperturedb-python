@@ -72,21 +72,21 @@ def parse_release(raw):
     return release
 
 
-def collect(project, run=read):
+def collect(project):
     require(isinstance(project, str) and PROJECT.fullmatch(
         project), "invalid_project_name")
     # Filters identify the Compose service without reading its environment/configuration.
-    identifiers = run(["docker", "container", "ls", "--all", "--no-trunc", "--quiet",
-                       "--filter", "label=com.docker.compose.project=" + project,
-                       "--filter", "label=com.docker.compose.service=aperturedb"]).splitlines()
+    identifiers = read(["docker", "container", "ls", "--all", "--no-trunc", "--quiet",
+                        "--filter", "label=com.docker.compose.project=" + project,
+                        "--filter", "label=com.docker.compose.service=aperturedb"]).splitlines()
     require(len(identifiers) == 1 and CONTAINER.fullmatch(
         identifiers[0]), "service_container_not_unique")
     container = identifiers[0]
-    image_id = run(["docker", "container", "inspect",
-                   "--format", "{{.Image}}", container])
+    image_id = read(["docker", "container", "inspect",
+                     "--format", "{{.Image}}", container])
     require(DIGEST.fullmatch(image_id), "invalid_image_identity")
     metadata = object_json(
-        run(["docker", "image", "inspect", "--format", IMAGE_FORMAT, image_id]))
+        read(["docker", "image", "inspect", "--format", IMAGE_FORMAT, image_id]))
     require(set(metadata) == {"id", "repo_digests"}
             and metadata["id"] == image_id, "invalid_image_identity")
     references = metadata["repo_digests"]
@@ -97,8 +97,8 @@ def collect(project, run=read):
                        if (match := REFERENCE.fullmatch(value))})
     require(official, "official_database_digest_missing")
     # Bound the only file read inside the container. Nothing executes from that file.
-    raw = run(["docker", "exec", container, "head",
-              "-c", "4097", "/VERSION.json"])
+    raw = read(["docker", "exec", container, "head",
+                "-c", "4097", "/VERSION.json"])
     release = parse_release(raw)
     # Docker's observed .Image identity can use different store representations;
     # retain it exactly and separately retain the official immutable RepoDigests.
@@ -107,9 +107,9 @@ def collect(project, run=read):
             "release": release}
 
 
-def record(project, output, run=read):
+def record(project, output):
     try:
-        result = collect(project, run)
+        result = collect(project)
         code = 0
     except IdentityError as error:
         result = {"schema_version": 2, "state": "failed",

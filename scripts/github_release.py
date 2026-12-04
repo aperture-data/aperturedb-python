@@ -61,7 +61,7 @@ def release_fields(body, tag):
     return body["id"]
 
 
-def publish(version, commit, token, transport=github):
+def publish(version, commit, token):
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise PublicationError("invalid_version")
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -69,17 +69,17 @@ def publish(version, commit, token, transport=github):
     if not isinstance(token, str) or not 0 < len(token) <= 8192 or "\r" in token or "\n" in token:
         raise PublicationError("missing_or_invalid_token")
     tag = version
-    status, existing = transport("GET", "/releases/tags/" + tag, None, token)
+    status, existing = github("GET", "/releases/tags/" + tag, None, token)
     if type(status) is not int or not 100 <= status <= 599:
         raise PublicationError("invalid_http_status")
     if status == 200:
         release_id = release_fields(existing, tag)
         # Keep the existing URL/ID, title, notes, assets and release flags.
-        status, body = transport("PATCH", "/releases/" + str(release_id),
-                                 {"target_commitish": commit}, token)
+        status, body = github("PATCH", "/releases/" + str(release_id),
+                              {"target_commitish": commit}, token)
         operation, expected = "updated", 200
     elif status == 404:
-        status, body = transport("POST", "/releases", {
+        status, body = github("POST", "/releases", {
             "tag_name": tag, "target_commitish": commit, "name": tag,
             "body": "Release " + tag, "draft": False, "prerelease": False}, token)
         release_id = None
@@ -94,14 +94,13 @@ def publish(version, commit, token, transport=github):
     return {"state": operation, "release_id": confirmed, "tag": tag, "commit": commit}
 
 
-def main(arguments=None, transport=github):
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--commit", required=True)
-    args = parser.parse_args(arguments)
+    args = parser.parse_args()
     try:
-        result = publish(args.version, args.commit,
-                         os.environ.get("TOKEN"), transport)
+        result = publish(args.version, args.commit, os.environ.get("TOKEN"))
         code = 0
     except PublicationError as error:
         result = {"state": "failed", "reason": error.reason}

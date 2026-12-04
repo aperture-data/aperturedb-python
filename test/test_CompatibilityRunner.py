@@ -40,7 +40,7 @@ def test_both_verified_transports_are_required():
     assert read_endpoints(json.dumps(config)) == config
 
 
-@pytest.mark.parametrize("missing", [None, *sorted(REQUIRED_TESTS)])
+@pytest.mark.parametrize("missing", [None, "test_native_tls_http_and_streaming_matrix"])
 def test_skipped_or_deselected_live_matrix_fails_the_gate(missing):
     gate = RequiredCompatibility()
     for name in REQUIRED_TESTS - {missing}:

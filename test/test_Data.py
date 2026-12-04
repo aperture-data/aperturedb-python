@@ -294,59 +294,6 @@ class TestEntityLoader():
         self.assertEqual(len(data) * 2, utils.count_images())
 
 
-# test EntityUpdateCSV with Person entity.
-
-
-class TestUpdatePersonEntityCSV():
-    def assertEqual(self, expected, actual):
-        if expected != actual:
-            raise AssertionError(
-                "Expected {}, got {}".format(expected, actual))
-
-    def assertTrue(self, condition):
-        if not condition:
-            raise AssertionError("Condition not true")
-    # verifies adding and no update when version isn't greater.
-
-
-# Test functionality of ImageUpdateCSV loader.
-@pytest.mark.skip(reason="Old csv not generated")
-class TestImageUpdateCSV():
-    def assertEqual(self, expected, actual):
-        if expected != actual:
-            raise AssertionError(
-                "Expected {}, got {}".format(expected, actual))
-
-    def assertTrue(self, condition):
-        if not condition:
-            raise AssertionError("Condition not true")
-
-    def test_images(self, utils, modify_data_from_csv):
-        data = modify_data_from_csv(
-            in_csv_file= "./input/images_update_and_add.adb.csv")
-        self.assertEqual(True, True)  # how to verify.
-
-# Test functionality of ImageForceNewestCSV loader.
-
-
-@pytest.mark.skip(reason="Old csv not generated")
-class TestImageForceNewestCSV():
-    def assertEqual(self, expected, actual):
-        if expected != actual:
-            raise AssertionError(
-                "Expected {}, got {}".format(expected, actual))
-
-    def assertTrue(self, condition):
-        if not condition:
-            raise AssertionError("Condition not true")
-
-    def test_images(self, utils, modify_data_from_csv):
-        #
-        data = modify_data_from_csv(
-            in_csv_file= "./input/images_newest_blobs.adb.csv")
-        self.assertEqual(True, True)  # how to verify.
-
-
 @pytest.mark.external_network
 @pytest.mark.remote_credentials
 class TestURILoader():
