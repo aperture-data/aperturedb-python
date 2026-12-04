@@ -44,25 +44,26 @@ langchain = ["langchain-core>=0.3,<2"]
 speedups = [
     "pybase64",
 ]
-# This is used when we build the docker image for notebook
+# TensorFlow 2.22's dataset iterator needs the NumPy 2 C API, while
+# facenet-pytorch requires NumPy 1.x in all three ML extras.
 notebook = [
     "torch",
     "torchvision",
-    "tensorflow",
+    "tensorflow<2.22",
     "facenet-pytorch",
 ]
 # User install requirements, guaranteed to be pip installable
 complete = [
     "torch",
     "torchvision",
-    "tensorflow",
+    "tensorflow<2.22",
     "facenet-pytorch",
 ]
 # Dev install requirements, bleeding edge, will break CI.
 dev = [
     "torch",
     "torchvision",
-    "tensorflow",
+    "tensorflow<2.22",
     "facenet-pytorch",
     "coverage",
     "autopep8",
