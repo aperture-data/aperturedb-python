@@ -1,6 +1,7 @@
 import time
 import logging
 
+import pytest
 import tensorflow as tf
 from aperturedb.TensorFlowDataset import ApertureDBTensorFlowDataset
 
@@ -88,10 +89,9 @@ class TestTfDatasets():
         if time_taken != 0:
             logger.info(f"Throughput (imgs/s): {len_limit / time_taken}")
 
-    def test_dynamic_label_dtype(self):
+    @pytest.mark.parametrize("label,expected_dtype", [(42, tf.int32), (3.14, tf.float32)])
+    def test_dynamic_label_dtype(self, label, expected_dtype):
         from unittest.mock import patch
-        import numpy as np
-        import cv2
 
         class DummyClient:
             def clone(self):
@@ -102,36 +102,15 @@ class TestTfDatasets():
 
         query = [{"FindImage": {"results": {"list": ["prop"]}}}]
 
-        with patch('aperturedb.TensorFlowDataset.execute_query') as mock_exec:
-            def side_effect_int(*args, **kwargs):
-                batch_dict = {"total_elements": 1}
-                entities = [{"prop": 42}]  # int
-                r = [{"FindImage": {"batch": batch_dict, "entities": entities}}]
-                img = np.zeros((10, 10, 3), dtype=np.uint8)
-                _, b_img = cv2.imencode('.jpg', img)
-                b = [b_img.tobytes()]
-                return None, r, b
-
-            mock_exec.side_effect = side_effect_int
+        replies = [
+            (0, [{"FindImage": {"status": 0, "count": 1}}], []),
+            (0, [{"FindImage": {"status": 0, "entities": [{"prop": label}]}}], []),
+        ]
+        with patch('aperturedb.TensorFlowDataset.execute_query', side_effect=replies):
             dataset_wrapper = ApertureDBTensorFlowDataset(
                 DummyClient(), query, label_prop="prop")
             dataset = dataset_wrapper.get_dataset()
-            assert dataset.element_spec[1].dtype == tf.int32
-
-            def side_effect_float(*args, **kwargs):
-                batch_dict = {"total_elements": 1}
-                entities = [{"prop": 3.14}]  # float
-                r = [{"FindImage": {"batch": batch_dict, "entities": entities}}]
-                img = np.zeros((10, 10, 3), dtype=np.uint8)
-                _, b_img = cv2.imencode('.jpg', img)
-                b = [b_img.tobytes()]
-                return None, r, b
-
-            mock_exec.side_effect = side_effect_float
-            dataset_wrapper_f = ApertureDBTensorFlowDataset(DummyClient(
-            ), [{"FindImage": {"results": {"list": ["prop"]}}}], label_prop="prop")
-            dataset_f = dataset_wrapper_f.get_dataset()
-            assert dataset_f.element_spec[1].dtype == tf.float32
+            assert dataset.element_spec[1].dtype == expected_dtype
 
     def test_findBlob(self, db, dataset_blob_labels):
         query = [{
@@ -163,15 +142,13 @@ class TestTfDatasets():
 
         query = [{"FindVideo": {"results": {"list": ["prop"]}}}]
 
-        with patch('aperturedb.TensorFlowDataset.execute_query') as mock_exec:
-            def side_effect(*args, **kwargs):
-                batch_dict = {"total_elements": 1}
-                entities = [{"prop": 1}]
-                r = [{"FindVideo": {"batch": batch_dict, "entities": entities}}]
-                b = [b"mock_video_bytes"]
-                return None, r, b
-
-            mock_exec.side_effect = side_effect
+        entities = [{"FindVideo": {"status": 0, "entities": [{"prop": 1}]}}]
+        replies = [
+            (0, [{"FindVideo": {"status": 0, "count": 1}}], []),
+            (0, entities, []),
+            (0, entities, [b"mock_video_bytes"]),
+        ]
+        with patch('aperturedb.TensorFlowDataset.execute_query', side_effect=replies):
             dataset_wrapper = ApertureDBTensorFlowDataset(
                 DummyClient(), query, label_prop="prop")
             dataset = dataset_wrapper.get_dataset()

@@ -138,15 +138,12 @@ class TestTorchDatasets():
 
         query = [{"FindVideo": {"results": {"list": ["prop"]}}}]
 
-        with patch('aperturedb.PyTorchDataset.execute_query') as mock_exec:
-            def side_effect(*args, **kwargs):
-                batch_dict = {"total_elements": 1}
-                entities = [{"prop": 1}]
-                r = [{"FindVideo": {"batch": batch_dict, "entities": entities}}]
-                b = [b"mock_video_bytes"]
-                return None, r, b
-
-            mock_exec.side_effect = side_effect
+        entities = [{"FindVideo": {"status": 0, "entities": [{"prop": 1}]}}]
+        replies = [
+            (0, [{"FindVideo": {"status": 0, "count": 1}}], []),
+            (0, entities, [b"mock_video_bytes"]),
+        ]
+        with patch('aperturedb.PyTorchDataset.execute_query', side_effect=replies):
             dataset = PyTorchDataset.ApertureDBDataset(
                 DummyClient(), query, label_prop="prop")
 
