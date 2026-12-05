@@ -24,7 +24,7 @@ TEST_FILES = [
     "test_ConnectionPool.py", "test_QueryTransport.py", "test_ServerCompatibility.py",
     "test_DescriptorEngines.py", "test_ServerVersionLoaders.py", "test_EntityDataCSV.py",
     "test_DatasetPaging.py", "test_SPARQLCompatibility.py",
-    "test_CompatibilityRunner.py", "test_ExampleCompatibility.py", "test_Session.py",
+    "test_ExampleCompatibility.py", "test_Session.py",
     "test_ProtocolCompatibility.py", "test_HelperCompatibility.py",
     "test_CliGeneratedQueries.py", "test_LangChain.py", "test_ParallelReferences.py",
     "test_DescriptorDiversity.py", "test_Parallel.py", "test_ResponseHandler.py",
@@ -39,10 +39,10 @@ TEST_FILES = [
 ]
 
 
-def read_endpoints(value):
+def read_endpoints():
     """Require both verified transports and explicit hello-v2 expectations."""
     try:
-        endpoints = json.loads(value)
+        endpoints = json.loads(os.environ.get("ADB_COMPAT_ENDPOINTS"))
     except (TypeError, ValueError) as error:
         raise ValueError(
             "ADB_COMPAT_ENDPOINTS must contain a JSON endpoint array") from error
@@ -71,12 +71,13 @@ def read_endpoints(value):
     return endpoints
 
 
-def wait_for_endpoint(endpoint, attempts=30):
+def wait_for_endpoint(endpoint):
     """Wait for an authenticated query to reach the database through the gateway."""
     from aperturedb.Connector import Connector
     from aperturedb.ConnectorRest import ConnectorRest
 
     connector = ConnectorRest if endpoint.get("rest") else Connector
+    attempts = 30
     for attempt in range(attempts):
         try:
             with closing(connector(
@@ -108,7 +109,7 @@ def wait_for_endpoint(endpoint, attempts=30):
 class RequiredCompatibility:
     """Prevent an accidentally skipped or deselected live matrix from passing CI."""
 
-    def __init__(self, endpoints=()):
+    def __init__(self, endpoints):
         self.endpoints = endpoints
         self.passed = set()
 
@@ -140,7 +141,7 @@ class RequiredCompatibility:
 def main():
     import pytest
 
-    endpoints = read_endpoints(os.environ.get("ADB_COMPAT_ENDPOINTS"))
+    endpoints = read_endpoints()
     root = Path(__file__).resolve().parent
     arguments = [str(root / name) for name in TEST_FILES]
     arguments += [

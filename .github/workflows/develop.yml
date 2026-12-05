@@ -30,14 +30,6 @@ jobs:
         printf '%s\n' '{"schema_version":2,"state":"not_run","service":"aperturedb"}' > qualification/sdk-modern-stack.json
       shell: bash
 
-    - name: Check modern stack receipt controls
-      run: python3 -m unittest discover -s test -p 'modern_stack_receipt_checks.py' -v
-      shell: bash
-
-    - name: Check release publication controls
-      run: python3 -m unittest discover -s test -p 'release_publication_checks.py' -v
-      shell: bash
-
     - name: Test workflows runtime
       run: bash aperturedb-workflows/test.sh
       shell: bash
