@@ -36,7 +36,7 @@ def load_cookbook(utils: Utils, db):
     os.chdir(temp_dir)
 
     # Pin the Cookbook script so the fixture stays stable.
-    file_url = "https://raw.githubusercontent.com/aperture-data/Cookbook/9be3b1123c60f4251572511c405692d626b7e8e2/scripts/convert_ingredients_adb_csv.py"
+    file_url = "https://raw.githubusercontent.com/aperture-data/aperturedb-applications/0.3.0/scripts/convert_ingredients_adb_csv.py"
     file_path = Path("convert_ingredients_adb_csv.py")
 
     try:
@@ -53,7 +53,7 @@ def load_cookbook(utils: Utils, db):
                           for c in dishes.columns]
         dishes.to_csv("dishes.adb.csv", index=False)
 
-        data = ImageDataCSV("dishes.adb.csv")
+        data = ImageDataCSV("dishes.adb.csv", class_name="Images")
         data = CLIPPyTorchEmbeddings(data, client=db)
         data = ImageProperties(data, client=db)
         data = CommonProperties(data, client=db)
