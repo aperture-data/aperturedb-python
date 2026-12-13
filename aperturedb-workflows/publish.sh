@@ -1,23 +1,22 @@
 #!/usr/bin/env bash
-# Publish the aperturedb-workflows wheel as aperturedata/aperturedb-workflows:<version>,
-# using the SDK version in aperturedb/__init__.py. Publishing an existing
-# version replaces its wheel with one built from this commit.
+# A runtime-only patch is a post-release of the matching SDK version.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source version.sh
 read_version
+package_version=$(awk '$1=="__version__" && $2=="=" {print $3}' \
+    aperturedb-workflows/aperturedb_workflows/__init__.py | tr -d '"')
+if [[ $package_version != "$BUILD_VERSION" ]]; then
+    suffix=${package_version#"$BUILD_VERSION".post}
+    [[ $package_version == "$BUILD_VERSION.post$suffix" && $suffix =~ ^[1-9][0-9]*$ ]] ||
+        { echo "Unexpected workflows version $package_version for SDK $BUILD_VERSION" >&2; exit 1; }
+fi
+BUILD_VERSION=$package_version
 target="registry-1.docker.io/aperturedata/aperturedb-workflows:$BUILD_VERSION"
 wheel="aperturedb_workflows-${BUILD_VERSION}-py3-none-any.whl"
 artifact_type=application/vnd.aperturedata.python-wheel.v1
 revision=$(git rev-parse HEAD)
-
-package_version=$(awk '$1=="__version__" && $2=="=" {print $3}' \
-    aperturedb-workflows/aperturedb_workflows/__init__.py | tr -d '"')
-if [[ $package_version != "$BUILD_VERSION" ]]; then
-    echo "aperturedb-workflows version $package_version must match the SDK version $BUILD_VERSION" >&2
-    exit 1
-fi
 
 dist=$(mktemp -d)
 trap 'rm -rf "$dist"' EXIT

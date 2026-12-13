@@ -26,7 +26,7 @@ embeddings = [
     "torch>=2.0",
     "torchvision",
     "open_clip_torch>=2.23",
-    "clip @ git+https://github.com/openai/CLIP.git",
+    "clip @ git+https://github.com/openai/CLIP.git@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6",
     "gpt4all",
     "sentence-transformers",
 ]

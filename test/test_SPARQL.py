@@ -1,15 +1,13 @@
 from pathlib import Path
 import os
 import re
-import runpy
-import requests
 import pytest
 import numpy as np
 import pandas as pd
 
 pytestmark = pytest.mark.external_network
 
-import tempfile
+import runpy
 from aperturedb.Utils import Utils
 from aperturedb.SPARQL import SPARQL
 from aperturedb.ImageDataCSV import ImageDataCSV
@@ -26,25 +24,15 @@ logger = logging.getLogger(__name__)
 
 
 @pytest.fixture
-def load_cookbook(utils: Utils, db):
+def load_cookbook(utils: Utils, db, tmp_path):
     utils.remove_all_indexes()
     utils.remove_all_objects()
 
-    temp_dir = tempfile.mkdtemp()
-    # temp_path = Path(temp_dir)
+    generator = Path(__file__).resolve().with_name("cookbook_fixture.py")
     original_dir = os.getcwd()
-    os.chdir(temp_dir)
-
-    # Pin the Cookbook script so the fixture stays stable.
-    file_url = "https://raw.githubusercontent.com/aperture-data/aperturedb-applications/0.3.0/scripts/convert_ingredients_adb_csv.py"
-    file_path = Path("convert_ingredients_adb_csv.py")
-
     try:
-        # Download the script file
-        response = requests.get(file_url)
-        file_path.write_text(response.text)
-
-        runpy.run_path(str(file_path), run_name="__main__")
+        os.chdir(tmp_path)
+        runpy.run_path(str(generator), run_name="__main__")
 
         # The Cookbook sheet has columns like "Recipe URL", but property
         # names must match [A-Za-z][A-Za-z0-9_-]{0,63}.
