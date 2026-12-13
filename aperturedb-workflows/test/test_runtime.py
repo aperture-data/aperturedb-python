@@ -21,11 +21,8 @@ COMMANDS = {
 
 
 def test_version_matches_the_sdk_released_with_it():
-    version = metadata.version("aperturedb-workflows")
-    assert version == aperturedb_workflows.__version__
-    base, sep, patch = version.partition(".post")
-    assert base == aperturedb.__version__
-    assert not sep or (patch.isdigit() and int(patch) > 0)
+    assert aperturedb_workflows.__version__ == aperturedb.__version__
+    assert metadata.version("aperturedb-workflows") == aperturedb.__version__
 
 
 def test_commands_load():
