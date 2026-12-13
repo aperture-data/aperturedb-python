@@ -13,8 +13,6 @@ concurrency:
 
 jobs:
   build_and_test:
-    outputs:
-      release: ${{ steps.release.outputs.kind }}
     runs-on:
     - self-hosted
     - X64
@@ -29,18 +27,6 @@ jobs:
         mkdir -p qualification
         printf '%s\n' '{"schema_version":2,"state":"not_run","service":"aperturedb"}' > qualification/sdk-modern-stack.json
       shell: bash
-
-    - name: Select SDK release or runtime-only patch
-      id: release
-      run: |
-        source version.sh
-        read_version
-        runtime=$(awk '$1=="__version__" {gsub(/"/,"",$3); print $3}' aperturedb-workflows/aperturedb_workflows/__init__.py)
-        if [[ "$runtime" == "$BUILD_VERSION" ]]; then
-          echo "kind=sdk" >> "$GITHUB_OUTPUT"
-        else
-          echo "kind=runtime" >> "$GITHUB_OUTPUT"
-        fi
 
     - name: Test workflows runtime
       run: bash aperturedb-workflows/test.sh
@@ -95,38 +81,7 @@ jobs:
           qualification/sdk-compat/junit.xml
         if-no-files-found: error
 
-  publish_runtime_patch:
-    if: needs.build_and_test.outputs.release == 'runtime'
-    needs:
-    - build_and_test
-
-    runs-on:
-    - self-hosted
-    - X64
-
-    steps:
-
-    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      with:
-        fetch-depth: 0
-
-    - name: Login to DockerHub
-      uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-      with:
-        username: ${{ fromJson(secrets.DOCKERHUB).username }}
-        password: ${{ fromJson(secrets.DOCKERHUB).password }}
-
-    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-      with:
-        python-version: '3.12'
-    - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1
-      with:
-        version: '1.3.0'
-    - name: Publish only the private workflows runtime
-      run: bash aperturedb-workflows/publish.sh
-
   publish_release:
-    if: needs.build_and_test.outputs.release == 'sdk'
     needs:
     - build_and_test
 

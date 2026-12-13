@@ -4,7 +4,7 @@
 It provides the status server, the database setup that runs before an
 application, argument validation and the shared Python helpers.
 
-Runtime-only fixes use a .postN suffix on the SDK version. The wheel is published
+It is released with the SDK under the same version. The wheel is published
 as the OCI artifact `aperturedata/aperturedb-workflows:<version>`, next to
 `aperturedata/aperturedb-python:<version>`. Infra retags both as `dev` and
 `latest`.
