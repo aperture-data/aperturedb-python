@@ -26,7 +26,7 @@ class ParallelQuery(Parallelizer.Parallelizer):
 
     By using `ParallelQuery`, users can fully utilize their CPU cores and
     network bandwidth to communicate with ApertureDB in parallel.
-    For information on JSON queries and batching, see the [ApertureDB JSON API documentation](/query_language/Overview/API%20Description).
+    For information on JSON queries and batching, see the [ApertureDB JSON API documentation](/query-reference/requests/request-format).
 
     Args:
         client (Connector): The database connector.
@@ -224,7 +224,7 @@ class ParallelQuery(Parallelizer.Parallelizer):
                     sq = 0
                     for i in range(0, len(r), self.commands_per_query):
                         # Some errors stop the whole query from being executed
-                        # https://docs.aperturedata.io/query_language/Overview/Responses#return-status
+                        # https://docs.aperturedata.io/query-reference/requests/status-codes-and-retries#return-status
                         if all(v['status'] == 0 for j in r[i:i + self.commands_per_query] for k, v in filter_per_group(j)):
                             sq += 1
                     worker_stats["succeeded_queries"] = sq

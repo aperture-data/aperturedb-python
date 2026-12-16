@@ -20,7 +20,7 @@ class FacenetPyTorchEmbeddings(Transformer):
         """
         Args:
             data: Subscriptable object
-            search_set_name: Name of the [descriptorset](/query_language/Reference/descriptor_commands/desc_commands/AddDescriptor) to use for the search.
+            search_set_name: Name of the [descriptorset](/query-reference/commands/descriptors/AddDescriptor) to use for the search.
         """
         self.search_set_name = kwargs.pop(
             "search_set_name", "facenet_pytorch_embeddings")

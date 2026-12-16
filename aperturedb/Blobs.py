@@ -13,7 +13,7 @@ class Blobs(Entities):
     """
     **The object mapper representation of blobs in ApertureDB.**
 
-    This class is a layer on top of the native JSON query (e.g., [FindBlob](/query_language/Reference/blob_commands/FindBlob)).
+    This class is a layer on top of the native JSON query (e.g., [FindBlob](/query-reference/commands/blobs/FindBlob)).
     It facilitates interactions with blobs in the database in the Pythonic way.
     """
     db_object = "_Blob"

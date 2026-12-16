@@ -94,10 +94,10 @@ also return their errors without automatic session recovery.
 ## 📚 Documentation & Examples
 
 *   [Getting Started Guide](https://docs.aperturedata.io/Setup/QuickStart)
-*   [Python SDK Reference](https://docs.aperturedata.io/category/aperturedb-python-sdk)
-*   [Simple Examples and Concepts](https://docs.aperturedata.io/category/start-with-basics)
-*   [Advanced ML Usage Examples](https://docs.aperturedata.io/category/build-ml-examples)
-*   [Sample Applications](https://docs.aperturedata.io/category/build-applications)
+*   [Python SDK Reference](https://docs.aperturedata.io/python_sdk)
+*   [Simple Examples and Concepts](https://docs.aperturedata.io/guides/basics)
+*   [Advanced ML Usage Examples](https://docs.aperturedata.io/guides/advanced)
+*   [Sample Applications](https://docs.aperturedata.io/guides/applications)
 
 ## 🛠 Development Setup
 

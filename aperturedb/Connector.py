@@ -120,7 +120,7 @@ class Connector(object):
     """
     **Class to facilitate connections with an instance of ApertureDB**
 
-    It lets the client execute any JSON query based on the [ApertureDB query language specification](/query_language/Overview/API%20Description)
+    It lets the client execute any JSON query based on the [ApertureDB query language specification](/query-reference/requests/request-format)
     It manages the TCP connection to the database.
 
     !!! note

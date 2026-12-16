@@ -87,7 +87,7 @@ class Utils(object):
     def status(self):
         """
         Executes a `GetStatus` query.
-        See [GetStatus](/query_language/Reference/db_commands/GetStatus) in the ApertureDB documentation for more information.
+        See [GetStatus](/query-reference/commands/database/GetStatus) in the ApertureDB documentation for more information.
         """
 
         q = [{"GetStatus": {}}]
@@ -109,7 +109,7 @@ class Utils(object):
     def get_schema(self, refresh=False):
         """
         Get the schema of the database.
-        See [GetSchema](/query_language/Reference/db_commands/GetSchema) in the ApertureDB documentation for more information.
+        See [GetSchema](/query-reference/commands/database/GetSchema) in the ApertureDB documentation for more information.
         """
 
         if refresh:
@@ -366,7 +366,7 @@ class Utils(object):
         """
         Print a summary of the database.
 
-        This is essentially a call to [GetSchema](/query_language/Reference/db_commands/GetSchema), with the results formatted in a more human-readable way.
+        This is essentially a call to [GetSchema](/query-reference/commands/database/GetSchema), with the results formatted in a more human-readable way.
         """
         r = schema_for_display(self.get_schema())
         s = json.loads(self.status())[0]["GetStatus"]
@@ -483,7 +483,7 @@ class Utils(object):
     def create_entity_index(self, class_name, property_key, property_type=None):
         """
         Create an index for an entity class.
-        See [CreateIndex](/query_language/Reference/db_commands/CreateIndex) in the ApertureDB documentation for more information.
+        See [CreateIndex](/query-reference/commands/database/CreateIndex) in the ApertureDB documentation for more information.
         """
 
         if property_type is not None:
@@ -499,7 +499,7 @@ class Utils(object):
         Create an index for a connection class. Pass a class_name dictionary
         with src, connection and dst names and a target dictionary with src
         and dst types.
-        See [CreateIndex](/query_language/Reference/db_commands/CreateIndex) in the ApertureDB documentation for more information.
+        See [CreateIndex](/query-reference/commands/database/CreateIndex) in the ApertureDB documentation for more information.
         """
 
         if property_type is not None:
@@ -518,7 +518,7 @@ class Utils(object):
     def remove_entity_index(self, class_name, property_key):
         """
         Remove an index for an entity class.
-        See [RemoveIndex](/query_language/Reference/db_commands/RemoveIndex) in the ApertureDB documentation for more information.
+        See [RemoveIndex](/query-reference/commands/database/RemoveIndex) in the ApertureDB documentation for more information.
         """
 
         return self._remove_index("entity", class_name, property_key)
@@ -527,7 +527,7 @@ class Utils(object):
         """
         Remove an index for a connection class. Use the class_name and target
         supplied to create_connection_index.
-        See [RemoveIndex](/query_language/Reference/db_commands/RemoveIndex) in the ApertureDB documentation for more information.
+        See [RemoveIndex](/query-reference/commands/database/RemoveIndex) in the ApertureDB documentation for more information.
         """
         selector = connection_selector(class_name, target)
         try:
@@ -721,7 +721,7 @@ class Utils(object):
         Remove a descriptor search space and its descriptors.
 
         Atomically remove the descriptors, their class and indexes, and dependent connection
-        classes and indexes. See [descriptor indexes](/query_language/Overview/DescriptorIndexes).
+        classes and indexes. See [descriptor indexes](/query-reference/data-model/descriptor-indexes).
 
         Args:
             set_name (str): The name of the descriptor set.
@@ -820,7 +820,7 @@ class Utils(object):
         """
         Remove all entities of a given class from the database.
 
-        See [DeleteEntity](/query_language/Reference/entity_commands/DeleteEntity) in the ApertureDB documentation for more information.
+        See [DeleteEntity](/query-reference/commands/entities/DeleteEntity) in the ApertureDB documentation for more information.
 
         Args:
             class_name (str): The class of the entities to remove.
@@ -858,7 +858,7 @@ class Utils(object):
         """
         Remove all connections of a given class from the database.
 
-        See [DeleteConnection](/query_language/Reference/connection_commands/DeleteConnection) in the ApertureDB documentation for more information.
+        See [DeleteConnection](/query-reference/commands/connections/DeleteConnection) in the ApertureDB documentation for more information.
 
         Args:
             class_name (str): The class of the connections to remove.
@@ -948,7 +948,7 @@ class Utils(object):
                     property_key: Optional[str] = None, kind: Optional[str] = None) -> List[dict]:
         """
         List index definitions, optionally filtered.
-        See [GetIndexes](/query_language/Reference/db_commands/GetIndexes) in the ApertureDB documentation for more information.
+        See [GetIndexes](/query-reference/commands/database/GetIndexes) in the ApertureDB documentation for more information.
 
         Args:
             target (str or dict, optional): Object type or a connection endpoint filter

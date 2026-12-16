@@ -15,7 +15,7 @@ import struct
 
 class ObjectType(Enum):
     """
-    Based on : [API description](/query_language/Overview/API%20Description)
+    Based on : [API description](/query-reference/requests/request-format)
 
     """
     BLOB = "_Blob"
@@ -449,10 +449,10 @@ class Query():
              filtered_knn: bool = None
              ) -> Query:
         """
-        The [specification](/query_language/Overview/API%20Description) for a command to be used in a query.
+        The [specification](/query-reference/requests/request-format) for a command to be used in a query.
 
         Args:
-            constraints (Constraints, optional): [Constraints](/query_language/Reference/shared_command_parameters/constraints) . Defaults to None.
+            constraints (Constraints, optional): [Constraints](/query-reference/parameters/constraints) . Defaults to None.
             with_class (ObjectType, optional): _description_. Defaults to ObjectType.CUSTOM.
             limit (int, optional): _description_. Defaults to -1.
             sort (Sort, optional): _description_. Defaults to None.
