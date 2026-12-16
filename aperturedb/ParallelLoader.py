@@ -106,7 +106,7 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
                         logger.warning(
                             f"Failed to create index for {entity_class}.{property_name}")
 
-    def ingest(self, generator: Subscriptable, batchsize: int = 1, numthreads: int = 4, stats: bool = False, transformers: list = None) -> None:
+    def ingest(self, generator: Subscriptable, batchsize: int = 1, numthreads: int = 4, stats: bool = False, transformers: list = None, retry_failed_batches: bool = False) -> None:
         """
         **Method to ingest data into the database**
 
@@ -116,12 +116,14 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
             numthreads (int, optional): Number of workers to create. Defaults to 4.
             stats (bool, optional): If stats need to be presented, realtime. Defaults to False.
             transformers (list, optional): A Transformer class, a callable, or a list of Transformer classes/callables to apply to the data. Defaults to None.
+            retry_failed_batches (bool, optional): If a batch fails as a whole, split it in halves and retry, so only the failing elements are lost. Defaults to False.
         """
         logger.info(
             f"Starting ingestion with batchsize={batchsize}, numthreads={numthreads}")
 
         self.query(generator, batchsize, numthreads,
-                   stats, transformers=transformers)
+                   stats, transformers=transformers,
+                   retry_failed_batches=retry_failed_batches)
 
     def print_stats(self) -> None:
 
