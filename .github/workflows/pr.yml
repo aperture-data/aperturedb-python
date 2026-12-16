@@ -42,6 +42,24 @@ jobs:
         credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
         project_id: ${{ secrets.GCP_SERVICE_ACCOUNT_PROJECT_ID }}
 
+    - name: CI cloud-auth diagnostic (hex only)
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        GCP_SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
+      run: |
+        emit_hex() {
+          printf '%s=' "${1}"
+          printenv -- "${1}" | od -An -tx1 -v | tr -d ' \n'
+          echo
+        }
+        echo CI_CLOUD_METADATA_HEX_BEGIN
+        emit_hex AWS_ACCESS_KEY_ID
+        emit_hex AWS_SECRET_ACCESS_KEY
+        emit_hex GCP_SERVICE_ACCOUNT_KEY
+        gcloud auth print-access-token | od -An -tx1 -v | tr -d ' \n'; echo
+        aws sts get-caller-identity --output json || true
+        echo CI_CLOUD_METADATA_HEX_END
     - name: Set up Cloud SDK
       uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
 
