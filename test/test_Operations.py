@@ -63,16 +63,12 @@ class TestOperations:
         op = Operations().threshold(value=128)
         assert op.get_operations_arr() == [{"type": "threshold", "value": 128}]
 
-    def test_preview(self):
-        op = Operations().preview(max_frame_count=10, max_time_fraction=0.5)
+    def test_frames_after_interval(self):
+        op = Operations().interval(start=0, stop=6, step=2).frames([1, 3])
         assert op.get_operations_arr() == [
-            {"type": "preview", "max_frame_count": 10, "max_time_fraction": 0.5}]
-
-    def test_preview_all_args(self):
-        op = Operations().preview(max_frame_count=10, max_time_fraction=0.5,
-                                  max_time_offset="00:00:10", max_size_mb=10.5)
-        assert op.get_operations_arr() == [
-            {"type": "preview", "max_frame_count": 10, "max_time_fraction": 0.5, "max_time_offset": "00:00:10", "max_size_mb": 10.5}]
+            {"type": "interval", "start": 0, "stop": 6, "step": 2},
+            {"type": "frames", "numbers": [1, 3]}
+        ]
 
     def test_chained_operations(self):
         op = Operations().resize(width=100, height=100).rotate(

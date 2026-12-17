@@ -52,7 +52,7 @@ def test_resolve_ignored_operations():
         {"type": "crop", "x": 10, "y": 10, "width": 50, "height": 50},
         {"type": "interval", "start": 0, "stop": 10, "step": 1},
         {"type": "threshold", "value": 128},
-        {"type": "preview"}
+        {"type": "frames", "numbers": [0, 2]}
     ]
     resolved = resolve(points, meta, operations)
     assert np.array_equal(resolved, points)

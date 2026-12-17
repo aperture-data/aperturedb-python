@@ -24,7 +24,7 @@ def _flip_mode(value: Union[str, int, None]) -> str:
 
 class Operations(object):
     """
-    **Operations that can be performed on the fly on any retrieved images**
+    Build a list of operations to apply to images, videos or clips.
 
     [Supported operations](/query-reference/parameters/operations)
     """
@@ -119,29 +119,21 @@ class Operations(object):
         self.operations_arr.append(op)
         return self
 
+    def frames(self, numbers: list[int]) -> Operations:
+        """Select video or clip frames by their zero-based positions.
+
+        Each position refers to the output of the preceding operation.
+        The server returns each selected frame once, in video order.
+        """
+        self.operations_arr.append({"type": "frames", "numbers": list(numbers)})
+        return self
+
     def threshold(self, value: int) -> Operations:
 
         op = {
             "type": "threshold",
             "value": value,
         }
-
-        self.operations_arr.append(op)
-        return self
-
-    def preview(self, max_frame_count: Optional[int] = None, max_time_fraction: Optional[float] = None, max_time_offset: Optional[str] = None, max_size_mb: Optional[float] = None) -> Operations:
-
-        op = {
-            "type": "preview"
-        }
-        if max_frame_count is not None:
-            op["max_frame_count"] = max_frame_count
-        if max_time_fraction is not None:
-            op["max_time_fraction"] = max_time_fraction
-        if max_time_offset is not None:
-            op["max_time_offset"] = max_time_offset
-        if max_size_mb is not None:
-            op["max_size_mb"] = max_size_mb
 
         self.operations_arr.append(op)
         return self
