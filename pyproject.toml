@@ -22,6 +22,7 @@ dependencies = [
     'matplotlib', 'pandas', 'kaggle!=1.6.15', 'google-cloud-storage',
     'ipython', 'dask[complete]', 'ipywidgets', 'pydantic>=2.6.0', 'devtools', 'typer',
     "opencv-python-headless",
+    "shapely>=2.0",
     # Pinning this to resolve test errors temporarily
     'ipywidgets==8.0.4',
     'keepalive-socket==0.0.1',
