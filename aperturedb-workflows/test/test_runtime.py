@@ -21,6 +21,7 @@ COMMANDS = {
 
 
 def test_version_matches_the_sdk_released_with_it():
+    assert metadata.version("aperturedb") == aperturedb.__version__
     assert aperturedb_workflows.__version__ == aperturedb.__version__
     assert metadata.version("aperturedb-workflows") == aperturedb.__version__
 

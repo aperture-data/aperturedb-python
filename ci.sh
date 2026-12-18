@@ -8,60 +8,24 @@ export COMPOSE_DOCKER_CLI_BUILD=${COMPOSE_DOCKER_CLI_BUILD:-1}
 # builds (in this and other runs) can actually reuse layers via --cache-from.
 INLINE_CACHE_ARG="--build-arg BUILDKIT_INLINE_CACHE=1"
 
-source $(dirname "${0}")/version.sh
+source "$(dirname "$0")/version.sh"
 
-# Check and updates version based on release branch name
 update_version() {
-    echo "Checking versions"
-    if [[ "${BRANCH_NAME}" != "release"* ]]; then
-        echo "Not release branch - skipping version update"
+    local next=${BRANCH_NAME#release-}
+    validate_version "$next"
+    if [[ $next == "$BUILD_VERSION" ]]; then
         return
     fi
-    IFS=. read MAJOR_V MINOR_V MICRO_V <<<"${BRANCH_NAME##release-}"
-    if [ -z "${MAJOR_V}" ]; then
-        echo "Missing major version"
-        exit 1
-    fi
-    if [ -z "${MINOR_V}" ]; then
-        echo "Missing minor version"
-        exit 1
-    fi
-    if [ -z "${MICRO_V}" ]; then
-        echo "Missing micro version"
-        exit 1
-    fi
-    VERSION_BUMP=${MAJOR_V}.${MINOR_V}.${MICRO_V}
-    if [ "${BUILD_VERSION}" == "${VERSION_BUMP}" ]; then
-        echo "Versions match - skipping update"
-        return
-    fi
-    echo "Updating version ${BUILD_VERSION} to ${VERSION_BUMP}"
-    # Replace version in __init__.py
-    printf '%s\n' "%s/__version__ = .*/__version__ = \"${VERSION_BUMP}\"/g" 'x' | ex aperturedb/__init__.py
-    # The workflows runtime is released under the SDK version.
-    printf '%s\n' "%s/__version__ = .*/__version__ = \"${VERSION_BUMP}\"/g" 'x' | ex aperturedb-workflows/aperturedb_workflows/__init__.py
 
-    # Commit and push version bump
+    printf '%s\n' "$next" > VERSION
     git config --local user.name "github-actions[bot]"
     git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-    git add ./aperturedb/__init__.py ./aperturedb-workflows/aperturedb_workflows/__init__.py
-    git commit -m "Version bump: ${BUILD_VERSION} to ${VERSION_BUMP}"
-    git push --set-upstream origin ${BRANCH_NAME}
-    BUILD_VERSION=${VERSION_BUMP}
+    git commit -m "Release Python SDK $next" -- VERSION
+    git push --set-upstream origin "$BRANCH_NAME"
+    BUILD_VERSION=$next
 }
 
-# Fetch branch
-if [ -z ${BRANCH_NAME+x} ]
-then
-    BRANCH_NAME=$(git rev-parse --abbrev-ref HEAD)
-fi
-
-# Fetch branch
-if [ -z ${COMMIT_HASH+x} ]
-then
-    COMMIT_HASH=$(git rev-parse HEAD)
-fi
-
+BRANCH_NAME=${BRANCH_NAME-$(git rev-parse --abbrev-ref HEAD)}
 echo "Branch: ${BRANCH_NAME}"
 if [ -z "${BRANCH_NAME}" ]
 then
@@ -69,20 +33,11 @@ then
     exit 0
 fi
 
-# Set default version to develop
-BUILD_VERSION=develop
-
-# Trigger read version
-read_version
-echo "Build version: ${BUILD_VERSION}"
-
-if [ "${UPDATE_BRANCH}" == "true" ]
-then
-    # Trigger update version
+if [[ ${UPDATE_BRANCH:-} == true && $BRANCH_NAME == release-* ]]; then
     update_version
-else
-    echo "UPDATE_BRANCH is not set"
 fi
+COMMIT_HASH=${COMMIT_HASH-$(git rev-parse HEAD)}
+echo "Build version: $BUILD_VERSION"
 
 # Set image extension according to branch
 if [ "${BRANCH_NAME}" == 'main' ]
@@ -112,7 +67,7 @@ build_tests(){
     mkdir -p docker/tests/aperturedata
     # test/stack.sh creates each test stack's files; clear any left by earlier runs.
     sudo rm -rf test/aperturedb
-    cp -r aperturedb examples pyproject.toml README.md docker/tests/aperturedata
+    cp -r VERSION aperturedb examples pyproject.toml README.md docker/tests/aperturedata
     mkdir -m 777 -p docker/tests/aperturedata/test/aperturedb
     cp -r test/*.py test/*.sh test/input docker/tests/aperturedata/test
 
@@ -131,7 +86,7 @@ build_tests(){
 build_complete(){
     COMPLETE_IMAGE=${DOCKER_REPOSITORY}/aperturedb-python-tests:complete
     mkdir -p docker/complete/aperturedata
-    cp -r aperturedb pyproject.toml README.md LICENSE docker/complete/aperturedata
+    cp -r VERSION aperturedb pyproject.toml README.md LICENSE docker/complete/aperturedata
 
     echo "Building image ${COMPLETE_IMAGE}"
     docker build --build-arg PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} --build-arg PIP_INDEX_URL=${PIP_INDEX_URL}  -t ${COMPLETE_IMAGE} --cache-from ${COMPLETE_IMAGE} -f docker/complete/Dockerfile .
@@ -171,7 +126,7 @@ build_notebook_dependencies_image(){
 build_notebook_image(){
     NOTEBOOK_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook${IMAGE_EXTENSION_WITH_VERSION}
     mkdir -p docker/notebook/aperturedata
-    cp -r aperturedb pyproject.toml LICENSE README.md docker/notebook/aperturedata
+    cp -r VERSION aperturedb pyproject.toml LICENSE README.md docker/notebook/aperturedata
     # Infra moves dev and latest from the versioned images; latest is only a cache here.
     CACHE_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook:latest
     CPU_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook-cpu${IMAGE_EXTENSION_WITH_VERSION}

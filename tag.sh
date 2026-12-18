@@ -2,14 +2,6 @@
 set -euo pipefail
 
 source "$(dirname "$0")/version.sh"
-read_version
-
-# Match the bare X.Y.Z tag expected by scripts/github_release.py.
-part='(0|[1-9][0-9]{0,5})'
-if [[ ! $BUILD_VERSION =~ ^$part\.$part\.$part$ ]]; then
-    echo "Invalid SDK release version: $BUILD_VERSION" >&2
-    exit 1
-fi
 
 ref="refs/tags/$BUILD_VERSION"
 commit=$(git rev-parse --verify 'HEAD^{commit}')

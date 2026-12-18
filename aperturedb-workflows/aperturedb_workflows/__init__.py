@@ -1,4 +1,7 @@
 """Runtime shared by ApertureDB workflow images."""
+from importlib.metadata import version
+from pathlib import Path
 
-# Released with the SDK under the same version; ci.sh bumps both.
-__version__ = "1.0.2"
+# A source checkout also works without installed distribution metadata.
+_src = Path(__file__).resolve().parents[1] / "VERSION"
+__version__ = _src.read_text().strip() if _src.is_file() else version(__name__)

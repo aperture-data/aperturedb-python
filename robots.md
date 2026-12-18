@@ -17,7 +17,7 @@ mkdir -p test/aperturedb/logs/runner_state
 mkdir -p docker/tests/aperturedata
 
 # 2. Copy the Python source and configurations over
-cp -r aperturedb examples pyproject.toml README.md docker/tests/aperturedata
+cp -r VERSION aperturedb examples pyproject.toml README.md docker/tests/aperturedata
 mkdir -m 777 -p docker/tests/aperturedata/test/aperturedb
 
 # 3. Copy test inputs and test scripts over

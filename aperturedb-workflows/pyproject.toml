@@ -58,7 +58,7 @@ packages = [
 aperturedb_workflows = ["*.sh", "site/sitecustomize.py"]
 
 [tool.setuptools.dynamic]
-version = {attr = "aperturedb_workflows.__version__"}
+version = {file = "VERSION"}
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]

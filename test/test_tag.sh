@@ -15,8 +15,15 @@ git config user.name "SDK test"
 git config user.email "sdk-test@example.invalid"
 git config push.followTags true
 cp "$root"/{tag,version}.sh .
+echo 1.0.3 > VERSION
+
+# Both release consumers need a literal in their staged SDK source.
 mkdir aperturedb
-echo '__version__ = "1.0.3"' > aperturedb/__init__.py
+cp "$root/aperturedb/__init__.py" aperturedb/
+source ./version.sh
+stamp_sdk_version .
+grep -Fxq '__version__ = "1.0.3"' aperturedb/__init__.py
+
 git add .
 git commit -qm first
 git tag -a unrelated -m unrelated
@@ -51,7 +58,7 @@ fi
 grep -q 'stale info' "$work/push.log"
 unset -f git
 
-echo '__version__ = "1.0.3.3"' > aperturedb/__init__.py
+echo 1.0.3.3 > VERSION
 if bash tag.sh 2>"$work/push.log"; then
     echo 'Unexpectedly published a PyPI revision as an SDK tag' >&2
     exit 1

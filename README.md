@@ -49,6 +49,10 @@ To install just the base client without optional deep learning extras:
 pip install aperturedb
 ```
 
+For a release, change only the root `VERSION` file. The SDK and workflows
+wheels, Git tag, and docs use its three-part version. Infra adds a fourth
+number on PyPI when the package contents change under an existing version.
+
 CI builds can install the promoted wheel from Docker Hub with ORAS. SDK main
 publishes the versioned artifact first (for example, `1.0.3`). That tag is
 available as soon as the SDK release completes. Infra assigns `latest` to the

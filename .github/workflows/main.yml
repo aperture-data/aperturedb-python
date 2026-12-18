@@ -111,12 +111,8 @@ jobs:
     - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1
       with:
         version: '1.3.0'
-    - name: Publish versioned SDK wheel
+    - name: Publish versioned SDK and workflows wheels
       run: bash publish.sh
-      shell: bash
-
-    - name: Publish versioned workflows wheel
-      run: bash aperturedb-workflows/publish.sh
       shell: bash
 
     - name: GitHub Release
@@ -126,7 +122,6 @@ jobs:
     - name: Publish docs content image
       run: |
         source version.sh
-        read_version
         docker build --build-arg SOURCE_REVISION="$GITHUB_SHA" -f docs-content/Dockerfile -t "aperturedata/aperturedb-python-docs:$BUILD_VERSION" .
         docker push "aperturedata/aperturedb-python-docs:$BUILD_VERSION"
       shell: bash
@@ -136,7 +131,6 @@ jobs:
         GH_TOKEN: ${{ secrets.PAT_INFRA }}
       run: |
         source version.sh
-        read_version
         jq -n --arg tag "$BUILD_VERSION" \
           '{event_type:"update-tag",client_payload:{component:"aperturedb-python",tag:$tag}}' \
           | curl --fail-with-body --silent --show-error \
