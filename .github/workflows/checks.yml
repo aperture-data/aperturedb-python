@@ -24,3 +24,6 @@ jobs:
 
     - name: Check tracked files for trailing whitespace
       run: git -c core.whitespace=blank-at-eol diff --check HEAD^ HEAD
+
+    - name: Check same-version SDK tag updates in a temporary Git repository
+      run: bash test/test_tag.sh
