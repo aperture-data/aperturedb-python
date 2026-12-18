@@ -70,17 +70,6 @@ jobs:
       run: python3 test/require_modern_stack.py qualification/sdk-modern-stack.json --expected-image "$(cat qualification/sdk-selected-image)" --expected-branch main
       shell: bash
 
-    - name: Upload modern stack identity receipt
-      if: always()
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-      with:
-        name: sdk-modern-stack-${{ github.run_id }}-${{ github.run_attempt }}
-        path: |
-          qualification/sdk-modern-stack.json
-          qualification/sdk-selected-image
-          qualification/sdk-compat/junit.xml
-        if-no-files-found: error
-
   publish_release:
     needs:
     - build_and_test
