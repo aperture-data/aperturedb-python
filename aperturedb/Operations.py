@@ -125,7 +125,8 @@ class Operations(object):
         Each position refers to the output of the preceding operation.
         The server returns each selected frame once, in video order.
         """
-        self.operations_arr.append({"type": "frames", "numbers": list(numbers)})
+        self.operations_arr.append(
+            {"type": "frames", "numbers": list(numbers)})
         return self
 
     def threshold(self, value: int) -> Operations:
