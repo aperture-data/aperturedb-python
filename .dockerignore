@@ -135,7 +135,7 @@ dmypy.json
 *.adb.csv
 *.jpg
 *.npy
-test/aperturedb/db*/
+test/aperturedb/
 test/input/blobs/
 docs/examples/
 examples/*/coco
@@ -143,14 +143,12 @@ examples/*/classification.txt
 kaggleds/
 examples/*/kaggleds/
 docs/*/*.svg
-test/aperturedb/log*
 adb-python/*
 /test/input/
 /test/input/images/
 
 .aperturedb
 test/data/
-test/aperturedb/certificate*/
 .devcontainer/aperturedb/
 .devcontainer/ca/
 test/*_ca/

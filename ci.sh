@@ -60,25 +60,28 @@ then
 fi
 echo "Repository: ${DOCKER_REPOSITORY}"
 
+# Stage only the client inputs. stack.sh owns the per-project server files.
+stage_tests(){
+    mkdir -p docker/tests/aperturedata
+    mkdir -p qualification
+    rm -f "$tests_iid"
+    cp -r VERSION aperturedb examples pyproject.toml README.md docker/tests/aperturedata
+    mkdir -m 777 -p docker/tests/aperturedata/test/aperturedb
+    cp -r test/*.py test/*.sh test/input docker/tests/aperturedata/test
+}
+
 build_tests(){
     # The tests run from the local :latest; only the build cache is pushed.
     TESTS_IMAGE=${DOCKER_REPOSITORY}/aperturedb-python-tests:latest
     CACHE_IMAGE=${DOCKER_REPOSITORY}/aperturedb-python-tests:cache
-    mkdir -p docker/tests/aperturedata
-    # test/stack.sh creates each test stack's files; clear any left by earlier runs.
-    sudo rm -rf test/aperturedb
-    cp -r VERSION aperturedb examples pyproject.toml README.md docker/tests/aperturedata
-    mkdir -m 777 -p docker/tests/aperturedata/test/aperturedb
-    cp -r test/*.py test/*.sh test/input docker/tests/aperturedata/test
-
     echo "Building image ${TESTS_IMAGE}"
     docker pull ${CACHE_IMAGE} || true
-    docker build ${INLINE_CACHE_ARG} --build-arg PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} --build-arg PIP_INDEX_URL=${PIP_INDEX_URL}  -t ${TESTS_IMAGE} --cache-from ${CACHE_IMAGE} -f docker/tests/Dockerfile .
+    docker build ${INLINE_CACHE_ARG} --iidfile "$tests_iid" --build-arg PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} --build-arg PIP_INDEX_URL=${PIP_INDEX_URL}  -t ${TESTS_IMAGE} --cache-from ${CACHE_IMAGE} -f docker/tests/Dockerfile .
     # Push the cache so --cache-from works across runners and cold starts.
     # Skipped on PR runs (NO_PUSH=true) to avoid polluting the registry with PR images.
     if [ "${NO_PUSH}" != "true" ]
     then
-        docker tag ${TESTS_IMAGE} ${CACHE_IMAGE}
+        docker tag "$(cat "$tests_iid")" "${CACHE_IMAGE}"
         docker push ${CACHE_IMAGE}
     fi
 }
@@ -124,12 +127,16 @@ build_notebook_dependencies_image(){
 
 # Build notebook image
 build_notebook_image(){
-    NOTEBOOK_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook${IMAGE_EXTENSION_WITH_VERSION}
+    local suffix=$IMAGE_EXTENSION_WITH_VERSION
+    if [[ -n ${NOTEBOOK_TAG:-} ]]; then
+        suffix=:$NOTEBOOK_TAG
+    fi
+    NOTEBOOK_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook${suffix}
     mkdir -p docker/notebook/aperturedata
     cp -r VERSION aperturedb pyproject.toml LICENSE README.md docker/notebook/aperturedata
     # Infra moves dev and latest from the versioned images; latest is only a cache here.
     CACHE_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook:latest
-    CPU_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook-cpu${IMAGE_EXTENSION_WITH_VERSION}
+    CPU_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook-cpu${suffix}
     docker pull ${CACHE_IMAGE} || true
     echo "Building image ${NOTEBOOK_IMAGE}"
     docker build ${INLINE_CACHE_ARG} --build-arg PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} --build-arg PIP_INDEX_URL=${PIP_INDEX_URL}  -t ${NOTEBOOK_IMAGE} --cache-from ${CACHE_IMAGE} -f docker/notebook/Dockerfile .
@@ -171,7 +178,37 @@ push_aws_ecr(){
     docker push 684446431133.dkr.ecr.${REGION}.amazonaws.com/${DST_IMAGE}
 }
 
-if [ "${RUN_TESTS}" == "true" ] || [ "${BUILD_DEPENDENCIES}" == "true" ]
+# Run a step in the background and prefix each line it prints with the step's name.
+start_job(){
+    local name=$1
+    shift
+    { "$@" 2>&1 | prefix_lines "${name}"; exit "${PIPESTATUS[0]}"; } &
+}
+
+prefix_lines(){
+    local line
+    while IFS= read -r line || [ -n "${line}" ]; do
+        printf '[%s] %s\n' "$1" "${line}"
+    done
+}
+
+# Stop processes and their children, children first.
+kill_tree(){
+    local pid
+    for pid in "$@"; do
+        kill_tree $(pgrep -P "${pid}" || true)
+        kill "${pid}" 2> /dev/null || true
+    done
+}
+
+# On an early exit, stop the steps still running and remove the test stack.
+stop_test_jobs(){
+    kill_tree $(jobs -pr)
+    wait || true
+    "${REPO_DIR}/test/run_compatibility_container.sh" down || true
+}
+
+if [ "${RUN_TESTS}" != "true" ] && [ "${BUILD_DEPENDENCIES}" == "true" ]
 then
     build_notebook_dependencies_image
 fi
@@ -186,20 +223,47 @@ then
     # large amount of work that would otherwise be discarded.
     BUILD_AUX_IMAGES=${BUILD_AUX_IMAGES:-true}
 
-    if [ "${BUILD_AUX_IMAGES}" == "true" ]
-    then
-        build_notebook_image
-    fi
-    build_tests
+    build_notebook_images(){
+        if [[ $BUILD_AUX_IMAGES == true || ${BUILD_DEPENDENCIES:-} == true ]]; then
+            build_notebook_dependencies_image
+        fi
+        if [[ $BUILD_AUX_IMAGES == true ]]; then
+            build_notebook_image
+        fi
+    }
 
+    # The test stack, the test image and the notebook images do not depend on
+    # each other, so they start together. The tests wait only for the stack and
+    # the test image.
+    REPO_DIR=$(pwd)
+    tests_iid="$REPO_DIR/qualification/sdk-tests.iid"
+    stage_tests
+    trap stop_test_jobs EXIT
+    start_job stack test/run_compatibility_container.sh up
+    stack_job=$!
+    start_job tests-image build_tests
+    tests_image_job=$!
+    start_job notebook build_notebook_images
+    notebook_job=$!
+
+    wait "${tests_image_job}"
+    wait "${stack_job}"
+
+    # A concurrent runner may have moved the local :latest tag by now.
+    tests_image=$(cat "$tests_iid")
+    [[ $tests_image =~ ^sha256:[0-9a-f]{64}$ ]]
     pushd "test"
-    ./run_compatibility_container.sh
+    SDK_TEST_IMAGE="$tests_image" ./run_compatibility_container.sh test
+    ./run_compatibility_container.sh down
     if [ "${BUILD_AUX_IMAGES}" == "true" ]
     then
         build_coverage_image
     fi
     rm -rf "./output/"
     popd
+
+    wait "${notebook_job}"
+    trap - EXIT
 fi
 
 

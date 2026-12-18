@@ -14,6 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Needs only Docker, so it runs beside the integration tests on a hosted runner.
+  workflows_runtime:
+    runs-on: ubuntu-latest
+
+    steps:
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    - name: Test workflows runtime
+      run: bash aperturedb-workflows/test.sh
+      shell: bash
+
   build-test:
     runs-on:
     - self-hosted
@@ -28,10 +40,6 @@ jobs:
       run: |
         mkdir -p qualification
         printf '%s\n' '{"schema_version":2,"state":"not_run","service":"aperturedb"}' > qualification/sdk-modern-stack.json
-      shell: bash
-
-    - name: Test workflows runtime
-      run: bash aperturedb-workflows/test.sh
       shell: bash
 
     - name: Login to DockerHub
@@ -77,6 +85,7 @@ jobs:
   build_and_deploy_docs:
     needs:
     - build-test
+    - workflows_runtime
 
     runs-on:
     - self-hosted

@@ -11,7 +11,23 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Keep notebook builds parallel without moving release tags until both suites pass.
+env:
+  NOTEBOOK_TAG: ci-${{ github.run_id }}
+
 jobs:
+  # Needs only Docker, so it runs beside the integration tests on a hosted runner.
+  workflows_runtime:
+    runs-on: ubuntu-latest
+
+    steps:
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    - name: Test workflows runtime
+      run: bash aperturedb-workflows/test.sh
+      shell: bash
+
   build_and_test:
     runs-on:
     - self-hosted
@@ -26,10 +42,6 @@ jobs:
       run: |
         mkdir -p qualification
         printf '%s\n' '{"schema_version":2,"state":"not_run","service":"aperturedb"}' > qualification/sdk-modern-stack.json
-      shell: bash
-
-    - name: Test workflows runtime
-      run: bash aperturedb-workflows/test.sh
       shell: bash
 
     - name: Login to DockerHub
@@ -73,6 +85,7 @@ jobs:
   publish_release:
     needs:
     - build_and_test
+    - workflows_runtime
 
     runs-on:
     - self-hosted
@@ -113,6 +126,14 @@ jobs:
         version: '1.3.0'
     - name: Publish versioned SDK and workflows wheels
       run: bash publish.sh
+      shell: bash
+
+    - name: Publish tested notebook images
+      run: |
+        source version.sh
+        for repo in aperturedb-notebook aperturedb-notebook-cpu; do
+          oras tag "registry-1.docker.io/aperturedata/$repo:$NOTEBOOK_TAG" "$BUILD_VERSION"
+        done
       shell: bash
 
     - name: GitHub Release
