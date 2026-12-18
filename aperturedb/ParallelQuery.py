@@ -67,6 +67,7 @@ class ParallelQuery(Parallelizer.Parallelizer):
         self.daskManager = None
         self.batch_command = execute_query
         self.error_counter_lock = threading.Lock()
+        self.retry_failed_batches = False
 
     def generate_batch(self, data: List[Tuple[Commands, Blobs]]) -> Tuple[Commands, Blobs]:
         """
@@ -187,6 +188,11 @@ class ParallelQuery(Parallelizer.Parallelizer):
                     def response_handler(query, qblobs, resp, rblobs, qindex): return indexless_handler(
                         query, qblobs, resp, rblobs)
 
+            # When a batch fails as a whole, it is split in halves and retried,
+            # so intermediate failures must not reach the user's error_handler:
+            # only the failure of a single query (or of the whole run without
+            # retries) is reported.
+            will_retry = self.retry_failed_batches and len(data) > 1
             result, r, b = self.batch_command(
                 client,
                 q,
@@ -197,7 +203,18 @@ class ParallelQuery(Parallelizer.Parallelizer):
                 self.blobs_per_query,
                 strict_response_validation=strict_response_validation,
                 cmd_index=batch_start,
-                error_handler=error_handler)
+                error_handler=None if will_retry else error_handler)
+            if result == 1 and will_retry:
+                # The transaction failed and was rolled back as a whole, so
+                # nothing from this batch was applied. Retry each half, which
+                # isolates the failing queries and lets the others succeed.
+                mid = len(data) // 2
+                logger.warning(
+                    f"Batch of {len(data)} queries at index {batch_start} failed; "
+                    f"retrying as {mid} + {len(data) - mid}")
+                self.do_batch(client, batch_start, data[:mid])
+                self.do_batch(client, batch_start + mid, data[mid:])
+                return
             if result == 0:
                 query_time = client.get_last_query_time()
                 worker_stats["succeeded_commands"] = len(q)
@@ -292,7 +309,7 @@ class ParallelQuery(Parallelizer.Parallelizer):
         return sum(stat["succeeded_commands"]
                    for stat in self.actual_stats)
 
-    def query(self, generator, batchsize: int = 1, numthreads: int = 4, stats: bool = False, transformers: list = None) -> None:
+    def query(self, generator, batchsize: int = 1, numthreads: int = 4, stats: bool = False, transformers: list = None, retry_failed_batches: bool = False) -> None:
         """
         This function takes as input the data to be executed in specified number of threads.
         The generator yields a tuple : (array of commands, array of blobs)
@@ -302,6 +319,7 @@ class ParallelQuery(Parallelizer.Parallelizer):
             numthreads (int, optional): Number of parallel workers. Defaults to 4.
             stats (bool, optional): Show statistics at end of query execution. Defaults to False.
             transformers (list, optional): A Transformer class, a callable, or a list of Transformer classes/callables to apply to the data. Defaults to None.
+            retry_failed_batches (bool, optional): When a batch fails as a whole transaction, split it in halves and retry each half recursively, so that only the failing queries are lost instead of the whole batch. Not supported with Dask. Defaults to False.
         """
 
         from aperturedb.transformers.transformer import Transformer
@@ -315,6 +333,9 @@ class ParallelQuery(Parallelizer.Parallelizer):
                         "Each transformer must be a subclass of Transformer or a callable.")
 
         use_dask = hasattr(generator, "use_dask") and generator.use_dask
+        if retry_failed_batches and use_dask:
+            raise ValueError("retry_failed_batches cannot be used with Dask mode.")
+        self.retry_failed_batches = retry_failed_batches
         if use_dask:
             if transformers or isinstance(generator, Transformer):
                 raise ValueError("Transformers cannot be used with Dask mode.")

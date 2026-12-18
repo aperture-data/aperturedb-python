@@ -484,6 +484,98 @@ class TestResponseHandler():
 
         assert len(changed_ids) == 2
 
+    @staticmethod
+    def _retry_fixture(monkeypatch, bad, n=8):
+        """A generator of `n` AddEntity queries, and a mocked Connector whose
+        transactions fail as a whole when they contain a `bad` item."""
+        from aperturedb.QueryGenerator import QueryGenerator
+        from aperturedb.Connector import Connector
+
+        class QG(QueryGenerator):
+            def __init__(self):
+                self.errors = []
+
+            def __len__(self):
+                return n
+
+            def getitem(self, idx):
+                return [{"AddEntity": {"class": "Item", "properties": {"i": idx}}}], []
+
+            def error_handler(self, q, r, b):
+                self.errors.append([c["AddEntity"]["properties"]["i"] for c in q])
+
+        inserted, calls = [], []
+        state = {"ok": True}
+
+        def mock_query(self, request, blobs):
+            if "GetSchema" in request[0]:
+                state["ok"] = True
+                return [{"GetSchema": {"status": 0}}], []
+            ids = [c["AddEntity"]["properties"]["i"] for c in request]
+            calls.append(ids)
+            if any(i in bad for i in ids):
+                state["ok"] = False
+                return {"status": -1, "info": "Transaction failed"}, []
+            state["ok"] = True
+            inserted.extend(ids)
+            return [{"AddEntity": {"status": 0}} for _ in request], []
+
+        monkeypatch.setattr(Connector, "query", mock_query)
+        monkeypatch.setattr(Connector, "last_query_ok", lambda self: state["ok"])
+        monkeypatch.setattr(Connector, "clone", lambda self: self)
+        return QG(), inserted, calls
+
+    def test_retry_failed_batches_isolates_bad_query(self, db, monkeypatch):
+        from aperturedb.ParallelQuery import ParallelQuery
+
+        generator, inserted, calls = self._retry_fixture(monkeypatch, bad={5})
+        querier = ParallelQuery(db)
+        querier.query(generator, numthreads=1, batchsize=8, stats=False,
+                      retry_failed_batches=True)
+
+        assert sorted(inserted) == [0, 1, 2, 3, 4, 6, 7]
+        # Only the single failing query is reported, once.
+        assert generator.errors == [[5]]
+        assert querier.error_counter == 1
+
+    def test_retry_failed_batches_disabled_by_default(self, db, monkeypatch):
+        from aperturedb.ParallelQuery import ParallelQuery
+
+        generator, inserted, calls = self._retry_fixture(monkeypatch, bad={5})
+        querier = ParallelQuery(db)
+        querier.query(generator, numthreads=1, batchsize=8, stats=False)
+
+        assert inserted == []
+        assert len(calls) == 1
+        assert generator.errors == [list(range(8))]
+        assert querier.error_counter == 1
+
+    def test_retry_failed_batches_all_bad(self, db, monkeypatch):
+        from aperturedb.ParallelQuery import ParallelQuery
+
+        generator, inserted, calls = self._retry_fixture(
+            monkeypatch, bad=set(range(3)), n=3)
+        querier = ParallelQuery(db)
+        querier.query(generator, numthreads=1, batchsize=3, stats=False,
+                      retry_failed_batches=True)
+
+        assert inserted == []
+        assert sorted(generator.errors) == [[0], [1], [2]]
+        assert querier.error_counter == 3
+
+    def test_retry_failed_batches_no_failure_no_retry(self, db, monkeypatch):
+        from aperturedb.ParallelQuery import ParallelQuery
+
+        generator, inserted, calls = self._retry_fixture(monkeypatch, bad=set())
+        querier = ParallelQuery(db)
+        querier.query(generator, numthreads=1, batchsize=4, stats=False,
+                      retry_failed_batches=True)
+
+        assert sorted(inserted) == list(range(8))
+        assert len(calls) == 2
+        assert generator.errors == []
+        assert querier.error_counter == 0
+
     def test_error_handler_total_failure(self, db, monkeypatch):
         from aperturedb.QueryGenerator import QueryGenerator
         from aperturedb.ParallelQuery import ParallelQuery
