@@ -1,9 +1,12 @@
-from typing import Callable, List, Optional, Dict, Tuple, Iterator
+from copy import deepcopy
+from typing import Callable, List, Optional, Tuple, Iterator
+
+from aperturedb.CommonLibrary import response_blob_offsets, response_slice
+from aperturedb.QueryError import QueryError, QueryInput, is_error_status
+from aperturedb.types import QueryResults
 import logging
 
 logger = logging.getLogger(__name__)
-
-# TODO: Elevate this to a shared library
 
 
 class SymbolicBatcher:
@@ -19,7 +22,7 @@ class SymbolicBatcher:
 
     def __init__(
         self,
-        execute_query: Callable[[List[dict], List[bytes]], Tuple[List[dict], List[bytes]]],
+        execute_query: Callable[[List[dict], List[bytes]], Tuple[QueryResults, List[bytes]]],
         batch_size: int = 100,
         prolog: Optional[Callable[[], List[dict]]] = None,
         epilog: Optional[Callable[[], List[dict]]] = None,
@@ -34,7 +37,6 @@ class SymbolicBatcher:
         self._blobs: List[bytes] = []
         self._ref_map: dict[str, int] = {}
         self._ref_counter = 1
-        self._batch_started = False
 
     def empty(self) -> bool:
         """Returns True if the batch is empty."""
@@ -42,21 +44,20 @@ class SymbolicBatcher:
 
     def add(self,
             items: Iterator[dict],
-            blobs: Optional[Iterator[bytes]] = [],
+            blobs: Optional[Iterator[bytes]] = None,
             response_handler=None):
 
-        self._batch_started = True
-
+        item = QueryInput(None, list(items), list(blobs)
+                          if blobs is not None else [])
+        item.validate()
+        start = len(self._commands)
+        self._commands.extend(item.query)
+        self._blobs.extend(item.blobs)
         if response_handler is not None:
-            # (start, length, response_handler)
-            self._response_handlers.append((len(self._commands), len(resolved),
-                                            response_handler))
-        self._commands.extend(items)
+            self._response_handlers.append(
+                (start, len(self._commands), response_handler))
 
-        if blobs is not None:
-            self._blobs.extend(blobs)
-
-        if self._count_commands() >= self.batch_size:
+        if len(self._commands) >= self.batch_size:
             self.flush()
 
     def flush(self):
@@ -65,41 +66,31 @@ class SymbolicBatcher:
 
         logger.info("Flushing %d commands", len(self._commands))
 
-        commands = []
-        for proto in self.prolog_fn():
-            commands.append(self._resolve_refs_in_command(proto))
-        commands_start = len(commands)
-
-        for proto in self._commands:
-            commands.append(self._resolve_refs_in_command(proto))
-
-        for proto in self.epilog_fn():
-            commands.append(self._resolve_refs_in_command(proto))
-
-        results, blobs = self.execute_query(commands, self._blobs)
-
-        for start, length, response_handler in self._response_handlers:
-            sub_results = results[commands_start +
-                                  start:commands_start + start + length]
-            assert len(sub_results) == length
-            result_blobs = None
-            for result in sub_results:
-                new_start = len(result_blobs)
-                if "blobs_start" in result:
-                    result_blobs.extend(
-                        blobs[result["blobs_start"]: result["blobs_start"] + result["returned"]])
-                    result["blobs_start"] = new_start
-                elif "blob_index" in result:
-                    result_blobs.append([blobs[result["blob_index"]]])
-                    result["blob_index"] = new_start
-            response_handler(result, result_blobs)
-
-        self._commands.clear()
-        self._blobs.clear()
-        self._response_handlers.clear()
+        # Detach the pending work before sending. A failed delivery or callback
+        # must never turn a later flush into an implicit retry of these writes.
+        pending, self._commands = self._commands, []
+        inputs, self._blobs = self._blobs, []
+        handlers, self._response_handlers = self._response_handlers, []
         self._ref_map.clear()
         self._ref_counter = 1
-        self._batch_started = False
+        prolog = self.prolog_fn()
+        commands = [self._resolve_refs_in_command(deepcopy(command))
+                    for command in [*prolog, *pending, *self.epilog_fn()]]
+        results, blobs = self.execute_query(commands, inputs)
+        request = QueryInput(None, commands, inputs)
+        if results.header["status"] != 200:
+            raise QueryError.request_error(
+                results, request, [request])
+        offsets = response_blob_offsets(request, results, blobs)
+        for index, result in enumerate(results):
+            detail = next(iter(result.values()))
+            if is_error_status(detail["status"]):
+                raise QueryError(detail, command_index=index, item=request,
+                                 input_command_index=index).with_header(results.header)
+
+        for start, stop, response_handler in handlers:
+            response_handler(*response_slice(
+                results, blobs, offsets, len(prolog) + start, len(prolog) + stop))
 
         logger.info("Flushed %d commands", len(commands))
 
@@ -133,8 +124,6 @@ class SymbolicBatcher:
         obj[field] = self._ref_map[symbol]
 
     def _resolve_refs_in_command(self, command):
-        # TODO: Deep copy?
-        logger.debug("Resolving refs in command: %s", command)
         assert isinstance(command, dict)
         command_name = next(iter(command))
         command_body = command[command_name]
@@ -147,10 +136,3 @@ class SymbolicBatcher:
             for x in ["src", "dst"]:
                 self._lookup_ref(command_body, x)
         return command
-
-    def _count_commands(self):
-        """Returns the number of commands in the batch.
-
-        This is abstracted in case we want to, say, count only Add commands.
-        """
-        return len(self._commands)

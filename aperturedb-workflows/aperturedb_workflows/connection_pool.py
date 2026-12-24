@@ -4,6 +4,7 @@ from typing import ContextManager, Optional
 
 from aperturedb.CommonLibrary import create_connector, execute_query
 from aperturedb.Connector import Connector
+from aperturedb.types import Blobs, Commands, QueryResults
 from aperturedb.Utils import Utils
 
 
@@ -91,7 +92,8 @@ class ConnectionPool:
         with self.get_connection() as connection:
             yield Utils(connection)
 
-    def query(self, query: str, blobs: Optional[list] = None, **kwargs):
+    def query(self, query: Commands | str, blobs: Optional[Blobs] = None,
+              **kwargs) -> tuple[QueryResults, Blobs]:
         """
         A convenience method to execute a query directly from the pool.
 
@@ -101,35 +103,35 @@ class ConnectionPool:
         This corresponds to the `query` method in the Connector class.
 
         Args:
-            query (str): The query string to execute.
+            query: Command array or its JSON representation.
             blobs (list): A list of blobs to include with the query.
             **kwargs: Other arguments for the Connector's query method.
 
         Returns:
-            Response from the executed query.
-            Blobs
+            Ordered results and output blobs. Check `results.header` for the
+            query status and outcome even if the result array is empty.
         """
         blobs = blobs if blobs is not None else []
         with self.get_connection() as connection:
             return connection.query(query, blobs, **kwargs)
 
-    def execute_query(self, query: str, blobs: Optional[list] = None, **kwargs):
+    def execute_query(self, query: Commands | str, blobs: Optional[Blobs] = None,
+                      **kwargs) -> tuple[int, QueryResults, Blobs]:
         """
         Execute a query using the connection pool.
         This corresponds to the `execute_query` method in CommonLibrary.
 
         Args:
-            query (str): The query to execute.
+            query: Command array or its JSON representation.
             blobs (list): Optional blobs to include with the query.
-            **kwargs: Additional keyword arguments for the query method.
+            **kwargs: Options for `execute_query`. Pass `raise_on_error=True`
+                to raise `QueryError` on a failed request or unexpected status.
 
         Returns:
-            status (int): The result code.
-                - 0 : if all commands succeeded
-                - 1 : if there was -1 in the response
-                - 2 : For any other code.
-            responses (CommandResponses): A list of dictionaries giving the response for each command.
-            blobs (Blobs): Possibly empty list of blobs returned by the query.
+            The SDK result code, ordered results and output blobs. Code 0 means
+            all command statuses were accepted, 1 means a request error and
+            2 means an unexpected command status. The result array can be
+            empty. Read `results.header` for the query status and outcome.
 
         See CommonLibrary.execute_query for details.
         """

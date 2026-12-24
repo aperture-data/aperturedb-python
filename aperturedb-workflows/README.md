@@ -11,9 +11,12 @@ as the OCI artifact `aperturedata/aperturedb-workflows:<version>`, next to
 
 ## Install
 
-Pull both wheels with ORAS 1.3 and install them together:
+Sign in with Docker Hub pull access to the private
+`aperturedata/aperturedb-workflows` repository. ORAS 1.3 reads your Docker
+credentials. Pull both wheels and install them together.
 
 ```bash
+docker login
 oras pull --output wheels registry-1.docker.io/aperturedata/aperturedb-python:latest
 oras pull --output wheels registry-1.docker.io/aperturedata/aperturedb-workflows:latest
 pip install wheels/aperturedb-*.whl wheels/aperturedb_workflows-*.whl
@@ -55,5 +58,5 @@ Python code imports the helpers from the package, for example
 
 ## Test
 
-`bash aperturedb-workflows/test.sh` builds both wheels from this checkout and
-tests them together in a Python 3.10 container.
+`bash aperturedb-workflows/test.sh` runs the workflow runtime tests with the
+local SDK in a Python 3.10 container.

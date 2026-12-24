@@ -87,22 +87,6 @@ setup_database() {
     local VERIFY_HOSTNAME_DEFAULT=$(wf-argparse --type bool --envar VERIFY_HOSTNAME --default true)
     local CA_CERT=$(wf-argparse --type file_path --envar CA_CERT --allow-unset)
 
-    # Initialize ADB_PORT
-    local ADB_PORT
-    local DB_PORT_VAL=""
-    if [ -n "${DB_PORT:-}" ]; then
-        DB_PORT_VAL=$(wf-argparse --type port --envar DB_PORT --allow-unset)
-        ADB_PORT="${DB_PORT_VAL}"
-    elif [ "${ADB_USE_REST}" == true ]; then
-        if [ "${ADB_USE_SSL}" == true ]; then
-            ADB_PORT=443
-        else
-            ADB_PORT=80
-        fi
-    else
-        ADB_PORT=55555
-    fi
-
     if [ -z "${APERTUREDB_KEY:-}" ]; then
         # Initialize ADB_HOST and ADB_VERIFY_HOSTNAME
         local ADB_HOST
@@ -127,7 +111,13 @@ setup_database() {
             fi
         fi
 
+        # The CLI chooses the default port for the selected transport.
         local params=()
+        if [ -n "${DB_PORT:-}" ]; then
+            local port
+            port=$(wf-argparse --type port --envar DB_PORT)
+            params+=(--port "$port")
+        fi
         if [ "${ADB_USE_SSL}" == false ]; then
             params+=(--no-use-ssl)
         elif [ "${ADB_VERIFY_HOSTNAME}" == false ]; then
@@ -145,7 +135,6 @@ setup_database() {
 
         adb config create default \
             --host=$ADB_HOST \
-            --port=$ADB_PORT \
             --username=$ADB_USER \
             --password=$ADB_PASS \
             "${params[@]}" \

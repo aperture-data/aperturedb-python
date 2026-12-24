@@ -246,11 +246,12 @@ class Embedder():
             delete_descriptor_set(client, descriptor_set)
         else:
             existing_properties = find_descriptor_set(
-                client, descriptor_set, engine)
+                client, descriptor_set, engine, include_disabled=True)
         needs_index = existing_properties is None
         if needs_index and not clean:
             # All index kinds on a class search the same stored embeddings.
-            existing_properties = find_descriptor_set(client, descriptor_set)
+            existing_properties = find_descriptor_set(
+                client, descriptor_set, include_disabled=True)
         if existing_properties:
             logger.info(
                 f"Found existing descriptor set {descriptor_set}: {existing_properties}")

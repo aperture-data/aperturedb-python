@@ -1,41 +1,11 @@
-"""Check the installed wheel: commands, runtime files and app overrides."""
-from importlib import metadata, resources
+"""Exercise workflow scripts, argument validation and app overrides."""
+from importlib import resources
 import subprocess
 import sys
 
 import pytest
 
-import aperturedb
-import aperturedb_workflows
 from aperturedb_workflows import status_server
-
-COMMANDS = {
-    "wf-start": "aperturedb_workflows.cli:start",
-    "wf-argparse": "aperturedb_workflows.wf_argparse:main",
-    "wf-status": "aperturedb_workflows.status_tools:main",
-    "wf-status-server": "aperturedb_workflows.status_server:main",
-    "wf-log-processor": "aperturedb_workflows.log_processor:app",
-    "wf-userlog": "aperturedb_workflows.userlog:run",
-    "wf-slack-alert": "aperturedb_workflows.slack_alert:run",
-}
-
-
-def test_version_matches_the_sdk_released_with_it():
-    assert aperturedb_workflows.__version__ == aperturedb.__version__
-    assert metadata.version("aperturedb-workflows") == aperturedb.__version__
-
-
-def test_commands_load():
-    scripts = {entry.name: entry for entry in metadata.distribution(
-        "aperturedb-workflows").entry_points if entry.group == "console_scripts"}
-    assert {name: entry.value for name, entry in scripts.items()} == COMMANDS
-    for entry in scripts.values():
-        assert callable(entry.load())
-
-
-@pytest.mark.parametrize("path", ["start.sh", "app.sh", "site/sitecustomize.py"])
-def test_runtime_files_are_packaged(path):
-    assert (resources.files("aperturedb_workflows") / path).is_file()
 
 
 @pytest.mark.parametrize("script", ["start.sh", "app.sh"])

@@ -2,7 +2,7 @@
 
 import argparse
 
-from aperturedb.CommonLibrary import create_connector
+from aperturedb.CommonLibrary import create_connector, execute_query
 
 
 def main(args):
@@ -10,8 +10,10 @@ def main(args):
     db = create_connector()
     query = [dict(UserLogMessage=dict(
         type=args.level, text=" ".join(args.text)))]
-    status, _ = db.query(query)
-    assert 0 == status[0]['UserLogMessage']['status'], (query, status)
+    try:
+        execute_query(db, query, raise_on_error=True)
+    finally:
+        db.close()
 
 
 def get_args():
