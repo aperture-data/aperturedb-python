@@ -1,14 +1,14 @@
 # initcommand.sh starts the database stack (test/stack.sh). The development
-# container joins its network, where the database is lenz:55551 and the REST
-# API is https://http-proxy:8443/api/.
+# container joins its network, where native TLS is on proxy:55555 and the REST
+# API is https://proxy:8443/api/.
 services:
   devcontainer:
     build:
       context: .
       dockerfile: Dockerfile
     environment:
-      DB_HOST: lenz
-      DB_PORT: 55551
+      DB_HOST: proxy
+      DB_PORT: 55555
       CA_CERT: /ca/ca.crt
     command: bash -c "while true; do sleep 1000; done"
     volumes:

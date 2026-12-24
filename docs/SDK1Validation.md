@@ -1,28 +1,38 @@
 # Python SDK release validation
 
-Pull requests, develop and main integration tests all use the
-infra-promoted `aperturedata/aperturedb-compose-single-node:dev` artifact, the
-newest athena main release, which infra stages in its develop environment. The
-runner resolves the database image digest before startup, verifies the running
-image against that digest and records the server's source revision. Before
-publishing, SDK main checks that the receipt is for that image and that the
-server was built from athena main.
-
-A single stack serves native TLS and HTTPS with certificate and hostname
-verification. Both transports exercise authentication, binary uploads,
-streaming, reconnection, descriptors, graph queries and image similarity.
-The same run also checks native connection pooling, SDK session handling,
-CSV ingestion and indexing, process-worker reauthentication, model-backed
-helpers and CLI timing for both connection profiles.
-
-Run the integration suite from the repository root with a test image built from
-the current checkout.
+Run both suites from the repository root with the same SDK test image built
+from the current checkout. Set `SDK_TEST_IMAGE` if the local image has a tag
+other than `aperturedata/aperturedb-python-tests:latest`.
 
 ```bash
-RUNNER_NAME=sdk_validation ./test/run_compatibility_container.sh
+ADB_COMPOSE=oci://aperturedata/aperturedb-compose-single-node:1.0.0 \
+  RUNNER_NAME=sdk_validation ./test/run_compatibility_container.sh
+./test/run_legacy_compatibility.sh
 ```
 
-Local runs default to `oci://aperturedata/aperturedb-compose-single-node:dev`.
-Set `ADB_COMPOSE` to select another published artifact. The runner writes the
-image identity to `qualification/sdk-modern-stack.json`, the JUnit report to
-`qualification/sdk-compat/junit.xml` and HTML coverage to `test/output/index.html`.
+Each runner resolves its single-node Compose package by digest with ORAS 1.3,
+starts an isolated stack and tears it down after testing. Both suites use
+native TLS and HTTPS with certificate and hostname verification. They exercise
+authentication, binary uploads, streaming, reconnection, descriptor search,
+graph queries, image similarity, LangChain and CSV ingestion with indexing.
+
+## ApertureDB 1.0.0
+
+The runner checks the running `occipital` service against the package's
+`aperturedata/occipital` build tag before and after testing. The server version
+and full commit must match the tag. Set `OPT_EXPECTED_BRANCH=main` to require
+a release build. Omitting `ADB_COMPOSE` selects the `dev` package.
+
+The full suite also checks connection pooling, session handling, attributed
+query failures, process-worker reauthentication, model-backed helpers and CLI
+timing. The runner writes the selected image to `qualification/sdk-selected-image`,
+the JUnit report to `qualification/sdk-compat/junit.xml` and HTML coverage to
+`test/output/index.html`.
+
+## ApertureDB 0.20.0
+
+The runner checks the package's `aperturedata/aperturedb:0.20.0` image against
+the running database and verifies the server version with `GetStatus`.
+The focused suite checks protocol discovery, session renewal across clones,
+request errors, batch failures without command positions and dataset paging.
+The JUnit report is written to `qualification/sdk-compat/legacy.xml`.

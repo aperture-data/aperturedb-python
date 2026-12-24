@@ -1,8 +1,6 @@
 set -e
 
-source $(dirname "$0")/version.sh
-
-read_version
+source "$(dirname "$0")/version.sh"
 
 echo "Configuring deployment with: $BUILD_VERSION"
 

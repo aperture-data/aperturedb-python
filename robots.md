@@ -3,7 +3,7 @@
 This guide is designed for automated agents and LLMs to quickly understand how to build and run the test suite for `py-aperturedb` locally.
 
 ## Prerequisites
-The integration tests rely on local `aperturedb` + `lenz` containers orchestrated by Docker Compose. The environment runs a client container to execute the `pytest` suite against these spun-up backends.
+The integration tests use a local Docker Compose stack. A client container runs `pytest` against `proxy` over native TLS and HTTPS.
 
 ---
 
@@ -17,7 +17,7 @@ mkdir -p test/aperturedb/logs/runner_state
 mkdir -p docker/tests/aperturedata
 
 # 2. Copy the Python source and configurations over
-cp -r aperturedb examples pyproject.toml README.md docker/tests/aperturedata
+cp -r VERSION aperturedb examples pyproject.toml README.md docker/tests/aperturedata
 mkdir -m 777 -p docker/tests/aperturedata/test/aperturedb
 
 # 3. Copy test inputs and test scripts over
@@ -33,9 +33,10 @@ DOCKER_BUILDKIT=1 docker build -t aperturedata/aperturedb-python-tests:latest -f
 
 ## 2. Running the integration suite
 
-From the repository root, run the test image against the infra-promoted
-Compose stack. The test container exercises native TLS and HTTPS on the same
-isolated network and records the database image digest and source revision.
+Install ORAS 1.3 and run the test image from the repository root.
+The test container exercises native TLS and HTTPS on the same
+isolated network. It verifies the Occipital service against the build tag
+selected by the Compose package and checks the full source commit.
 
 ```bash
 RUNNER_NAME=sdk_local ./test/run_compatibility_container.sh

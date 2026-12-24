@@ -32,7 +32,7 @@ If you only need to run a single test file (e.g. `test_Session.py`) and don't wa
    cd test
    ./stack.sh up local
    ```
-2. Update `test/dbinfo.py`: both hosts `localhost`, `DB_TCP_PORT = 55555`, `DB_REST_PORT = 443` (or the `ADB_TCP_PORT` and `HTTPS_PORT` you set), and `CA_CERT = 'aperturedb/local/ca/ca.crt'`. Run `./stack.sh down local` when done.
+2. Update `test/dbinfo.py`: both hosts `localhost`, `DB_TCP_PORT = 55555`, `DB_REST_PORT = 443` (or the `TLS_PORT` and `HTTPS_PORT` you set), and `CA_CERT = 'aperturedb/local/ca/ca.crt'`. Run `./stack.sh down local` when done.
 3. Execute the single test:
    ```bash
    PROJECT=aperturedata KAGGLE_username=ci KAGGLE_key=dummy python3 -m pytest test_Session.py -v -s --log-cli-level=DEBUG

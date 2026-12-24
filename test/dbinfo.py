@@ -2,9 +2,9 @@
 # This file containts information on to access the server
 
 
-DB_TCP_HOST  = "lenz"
-DB_REST_HOST = "http-proxy"
-DB_TCP_PORT  = 55551
+DB_TCP_HOST  = "proxy"
+DB_REST_HOST = "proxy"
+DB_TCP_PORT  = 55555
 DB_REST_PORT = 8443
 DB_USER      = "admin"
 DB_PASSWORD  = "admin"

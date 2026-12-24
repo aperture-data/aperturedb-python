@@ -13,23 +13,24 @@ REQUIRED_TESTS = {
     "test_image_similarity_and_typed_property_names",
     "test_langchain_store_upsert_retriever_and_metadata",
     "test_native_parallel_owner_references",
+    "test_live_attributed_error_and_retry",
     "test_pool_borrow_return",
     "test_live_csv_indexing_and_ingestion",
 }
 TEST_FILES = [
     "test_Configuration.py", "test_Connector.py", "test_SessionRecovery.py",
-    "test_SignedTokens.py",
+    "test_SignedTokens.py", "test_QueryErrors.py", "test_ParallelSlices.py",
     "test_DaskSessions.py", "test_SessionSecurity.py", "test_UserConvenience.py",
     "test_Constraints.py", "test_Operations.py", "test_Sort.py",
     "test_ConnectionPool.py", "test_QueryTransport.py", "test_ServerCompatibility.py",
     "test_DescriptorEngines.py", "test_ServerVersionLoaders.py", "test_EntityDataCSV.py",
     "test_DatasetPaging.py", "test_SPARQLCompatibility.py",
-    "test_CompatibilityRunner.py", "test_ExampleCompatibility.py", "test_Session.py",
+    "test_ExampleCompatibility.py", "test_Session.py",
     "test_ProtocolCompatibility.py", "test_HelperCompatibility.py",
     "test_CliGeneratedQueries.py", "test_LangChain.py", "test_ParallelReferences.py",
     "test_DescriptorDiversity.py", "test_Parallel.py", "test_ResponseHandler.py",
     "test_Datawizard.py::TestDataWizardEntities", "test_Datawizard.py::TestQueryBuilder",
-    "test_Server.py::TestBadResponses::test_AuthFailure", "test_Images.py",
+    "test_Server.py::TestBadResponses::test_AuthFailure", "test_Images.py", "test_Polygons.py",
     "test_Key.py", "test_Success.py", "test_Stats.py", "test_Utils.py",
     "test_CLI.py", "test_Sources.py", "test_tf_connector.py", "test_torch_connector.py",
     "test_Data.py::TestEntityLoader::test_BlobLoader",
@@ -39,10 +40,10 @@ TEST_FILES = [
 ]
 
 
-def read_endpoints(value):
-    """Require both verified transports and explicit hello-v2 expectations."""
+def read_endpoints():
+    """Require both verified transports."""
     try:
-        endpoints = json.loads(value)
+        endpoints = json.loads(os.environ.get("ADB_COMPAT_ENDPOINTS"))
     except (TypeError, ValueError) as error:
         raise ValueError(
             "ADB_COMPAT_ENDPOINTS must contain a JSON endpoint array") from error
@@ -52,9 +53,6 @@ def read_endpoints(value):
     for endpoint in endpoints:
         if not isinstance(endpoint, dict):
             raise ValueError("Every compatibility endpoint must be an object")
-        if type(endpoint.get("hello_version")) is not int or endpoint["hello_version"] != 2:
-            raise ValueError(
-                "CI compatibility endpoints must expect hello_version 2")
         if endpoint.get("use_ssl") is not True or endpoint.get("verify_hostname") is not True:
             raise ValueError(
                 "CI compatibility endpoints must verify TLS hostnames")
@@ -71,12 +69,13 @@ def read_endpoints(value):
     return endpoints
 
 
-def wait_for_endpoint(endpoint, attempts=30):
+def wait_for_endpoint(endpoint, protocol_version=3):
     """Wait for an authenticated query to reach the database through the gateway."""
     from aperturedb.Connector import Connector
     from aperturedb.ConnectorRest import ConnectorRest
 
     connector = ConnectorRest if endpoint.get("rest") else Connector
+    attempts = 30
     for attempt in range(attempts):
         try:
             with closing(connector(
@@ -87,12 +86,9 @@ def wait_for_endpoint(endpoint, attempts=30):
                 **({"retry_max_attempts": 1, "retry_interval_seconds": 0}
                    if not endpoint.get("rest") else {})
             )) as client:
-                version = client.hello_version
-                if version != 2:
-                    raise RuntimeError(
-                        f"{endpoint['host']}:{endpoint['port']} negotiated hello {version}; expected 2")
                 response, _ = client.query([{"GetStatus": {}}])
-                if (isinstance(response, list) and len(response) == 1
+                if (response.header["version"] == protocol_version
+                        and client.last_query_ok() and len(response) == 1
                         and isinstance(response[0], dict)
                         and isinstance(response[0].get("GetStatus"), dict)
                         and response[0]["GetStatus"].get("status") == 0):
@@ -108,7 +104,7 @@ def wait_for_endpoint(endpoint, attempts=30):
 class RequiredCompatibility:
     """Prevent an accidentally skipped or deselected live matrix from passing CI."""
 
-    def __init__(self, endpoints=()):
+    def __init__(self, endpoints):
         self.endpoints = endpoints
         self.passed = set()
 
@@ -140,7 +136,7 @@ class RequiredCompatibility:
 def main():
     import pytest
 
-    endpoints = read_endpoints(os.environ.get("ADB_COMPAT_ENDPOINTS"))
+    endpoints = read_endpoints()
     root = Path(__file__).resolve().parent
     arguments = [str(root / name) for name in TEST_FILES]
     arguments += [

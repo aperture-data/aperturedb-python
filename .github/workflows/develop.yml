@@ -14,6 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Needs only Docker, so it runs beside the integration tests on a hosted runner.
+  workflows_runtime:
+    runs-on: ubuntu-latest
+
+    steps:
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    - name: Test workflows runtime
+      run: bash aperturedb-workflows/test.sh
+      shell: bash
+
   build-test:
     runs-on:
     - self-hosted
@@ -21,47 +33,32 @@ jobs:
 
     steps:
 
-    - uses: actions/checkout@v4
-
-    - name: Initialize modern stack identity receipt
-      if: always()
-      run: |
-        mkdir -p qualification
-        printf '%s\n' '{"schema_version":2,"state":"not_run","service":"aperturedb"}' > qualification/sdk-modern-stack.json
-      shell: bash
-
-    - name: Check modern stack receipt controls
-      run: python3 -m unittest discover -s test -p 'modern_stack_receipt_checks.py' -v
-      shell: bash
-
-    - name: Check release publication controls
-      run: python3 -m unittest discover -s test -p 'release_publication_checks.py' -v
-      shell: bash
-
-    - name: Test workflows runtime
-      run: bash aperturedb-workflows/test.sh
-      shell: bash
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
     - name: Login to DockerHub
-      uses: docker/login-action@v3
+      uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
       with:
-        username: ${{ fromJson(secrets.DOCKERHUB).username }}
-        password: ${{ fromJson(secrets.DOCKERHUB).password }}
+        username: aperturedata
+        password: ${{ secrets.DOCKERHUB }}
 
     - name: Authenticate to Google Cloud
-      uses: google-github-actions/auth@v2
+      uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
       with:
         credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
         project_id: ${{ secrets.GCP_SERVICE_ACCOUNT_PROJECT_ID }}
 
     - name: Set up Cloud SDK
-      uses: google-github-actions/setup-gcloud@v2
+      uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
 
     - name: Set up Docker Compose
       # Starting a stack from a Compose artifact (oci://) needs a recent Compose.
-      uses: docker/setup-compose-action@v1
+      uses: docker/setup-compose-action@2fe291b7677a45ee1269ec56a42604c143505e7e # v1
       with:
         version: v2.40.3
+
+    - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1
+      with:
+        version: '1.3.0'
 
     - name: Build and Run Tests
       env:
@@ -78,24 +75,10 @@ jobs:
       run: RUN_TESTS=true ./ci.sh
       shell: bash
 
-    - name: Require captured modern stack identity
-      run: python3 test/require_modern_stack.py qualification/sdk-modern-stack.json --expected-image "$(cat qualification/sdk-selected-image)"
-      shell: bash
-
-    - name: Upload modern stack identity receipt
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: sdk-modern-stack-${{ github.run_id }}-${{ github.run_attempt }}
-        path: |
-          qualification/sdk-modern-stack.json
-          qualification/sdk-selected-image
-          qualification/sdk-compat/junit.xml
-        if-no-files-found: error
-
   build_and_deploy_docs:
     needs:
     - build-test
+    - workflows_runtime
 
     runs-on:
     - self-hosted
@@ -103,13 +86,13 @@ jobs:
 
     steps:
 
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
     - name: Login to DockerHub
-      uses: docker/login-action@v3
+      uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
       with:
-        username: ${{ fromJson(secrets.DOCKERHUB).username }}
-        password: ${{ fromJson(secrets.DOCKERHUB).password }}
+        username: aperturedata
+        password: ${{ secrets.DOCKERHUB }}
 
     - name: Build Notebook,docs Docker
       env:

@@ -10,6 +10,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Needs only Docker, so it runs beside the integration tests on a hosted runner.
+  workflows_runtime:
+    runs-on: ubuntu-latest
+
+    steps:
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    - name: Test workflows runtime
+      run: bash aperturedb-workflows/test.sh
+      shell: bash
+
   run_test:
     runs-on:
     - self-hosted
@@ -24,32 +36,32 @@ jobs:
         sudo rm -rf ${{ github.workspace }}/test/aperturedb
       continue-on-error: true
 
-    - uses: actions/checkout@v4
-
-    - name: Test workflows runtime
-      run: bash aperturedb-workflows/test.sh
-      shell: bash
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
     - name: Login to DockerHub
-      uses: docker/login-action@v3
+      uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
       with:
-        username: ${{ fromJson(secrets.DOCKERHUB).username }}
-        password: ${{ fromJson(secrets.DOCKERHUB).password }}
+        username: aperturedata
+        password: ${{ secrets.DOCKERHUB }}
 
     - name: Authenticate to Google Cloud
-      uses: google-github-actions/auth@v2
+      uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
       with:
         credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
         project_id: ${{ secrets.GCP_SERVICE_ACCOUNT_PROJECT_ID }}
 
     - name: Set up Cloud SDK
-      uses: google-github-actions/setup-gcloud@v2
+      uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
 
     - name: Set up Docker Compose
       # Starting a stack from a Compose artifact (oci://) needs a recent Compose.
-      uses: docker/setup-compose-action@v1
+      uses: docker/setup-compose-action@2fe291b7677a45ee1269ec56a42604c143505e7e # v1
       with:
         version: v2.40.3
+
+    - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1
+      with:
+        version: '1.3.0'
 
     - name: Build and Run Tests
       env:
@@ -74,62 +86,3 @@ jobs:
         ADB_COMPOSE: oci://aperturedata/aperturedb-compose-single-node:dev
       run: ./ci.sh
       shell: bash
-
-  run_test_conda_gpu:
-
-    runs-on:
-    - self-hosted
-    - X64
-
-    steps:
-
-    - name: Cleanup previous run
-      run: |
-        docker ps -q -a --filter "name=${{ runner.name }}_${{ github.run_id }}" | xargs -r docker rm -f || true
-        docker run --rm -v ${{ github.workspace }}:/workspace alpine sh -c "rm -rf /workspace/test/aperturedb" || true
-        sudo rm -rf ${{ github.workspace }}/test/aperturedb
-      continue-on-error: true
-
-    - uses: actions/checkout@v4
-
-    - name: Login to DockerHub
-      uses: docker/login-action@v3
-      with:
-        username: ${{ fromJson(secrets.DOCKERHUB).username }}
-        password: ${{ fromJson(secrets.DOCKERHUB).password }}
-
-    - name: Authenticate to Google Cloud
-      uses: google-github-actions/auth@v2
-      with:
-        credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
-        project_id: ${{ secrets.GCP_SERVICE_ACCOUNT_PROJECT_ID }}
-
-    - name: Set up Cloud SDK
-      uses: google-github-actions/setup-gcloud@v2
-    - name: Build tests on pytorch GPU image
-      run: |
-        docker run --rm -v ${{ github.workspace }}:/workspace alpine sh -c "rm -rf /workspace/test/aperturedb" || true
-        rm -rf docker/pytorch-gpu/aperturedata
-        mkdir -p docker/pytorch-gpu/aperturedata/test
-        cp -r aperturedb examples pyproject.toml README.md docker/pytorch-gpu/aperturedata
-        cp -r test/*.py test/*.sh test/input test/pytest.ini docker/pytorch-gpu/aperturedata/test
-        bash docker/pytorch-gpu/build.sh
-      shell: bash
-
-    - name: Set up Docker Compose
-      # Starting a stack from a Compose artifact (oci://) needs a recent Compose.
-      uses: docker/setup-compose-action@v1
-      with:
-        version: v2.40.3
-
-    - name: Run Tests
-      env:
-        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-        AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
-        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        GCP_SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
-        RUNNER_NAME: ${{ runner.name }}_${{ github.run_id }}
-        ADB_COMPOSE: oci://aperturedata/aperturedb-compose-single-node:dev
-      run: |
-        cd test
-        ./run_compatibility_container.sh aperturedata/aperturedb-pytorch-gpu

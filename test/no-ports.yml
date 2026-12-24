@@ -2,7 +2,5 @@
 # stack only through its project network, so stacks running side by side on
 # one host never compete for host ports.
 services:
-  lenz:
-    ports: !reset []
-  http-proxy:
+  proxy:
     ports: !reset []

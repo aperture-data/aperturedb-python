@@ -54,8 +54,8 @@ done
 
 # Server logs, and this runner state, are archived with failed test logs.
 for stack in $(stacks); do
-    mkdir -p "aperturedb/${stack}/data/aperturedb_logs/runner_state"
-    check_containers_networks > "aperturedb/${stack}/data/aperturedb_logs/runner_state/runner_state.log"
+    mkdir -p "aperturedb/${stack}/data/occipital_logs/runner_state"
+    check_containers_networks > "aperturedb/${stack}/data/occipital_logs/runner_state/runner_state.log"
 done
 check_containers_networks
 
@@ -63,55 +63,6 @@ REPOSITORY="aperturedata/aperturedb-python-tests"
 if ! [ -z ${1+x} ]
 then
      REPOSITORY="$1"
-fi
-
-# Wait for the stack(s) to be ready instead of blindly sleeping. Each lenz
-# instance exposes a health port (58085) that becomes reachable once the
-# service is up; the HTTP proxy is ready once port 8081 answers.
-wait_for_stack() {
-    local tag=$1
-    local network=${tag}_default
-    local timeout=60
-    local elapsed=0
-    echo "Waiting for stack ${tag} to become ready (timeout ${timeout}s)..."
-    while [ $elapsed -lt $timeout ]; do
-        local lenz_ready=0
-        local proxy_ready=0
-
-        if docker run --rm --network=${network} curlimages/curl:latest \
-                nc -z -w 2 lenz 58085 >/dev/null 2>&1; then
-            lenz_ready=1
-        fi
-
-        if [[ "$tag" == *"_http" ]]; then
-            if docker run --rm --network=${network} curlimages/curl:latest \
-                    -sS -o /dev/null -m 2 http://http-proxy:8081/ >/dev/null 2>&1; then
-                proxy_ready=1
-            fi
-
-            if [ "$lenz_ready" -eq 1 ] && [ "$proxy_ready" -eq 1 ]; then
-                echo "Stack ${tag} is ready after ${elapsed}s"
-                return 0
-            fi
-        else
-            if [ "$lenz_ready" -eq 1 ]; then
-                echo "Stack ${tag} is ready after ${elapsed}s"
-                return 0
-            fi
-        fi
-
-        sleep 2
-        elapsed=$((elapsed + 2))
-    done
-    echo "WARNING: stack ${tag} did not report ready within ${timeout}s; proceeding anyway"
-    return 0
-}
-
-if [ "$TEST_PROTOCOL" == "http" ] || [ "$TEST_PROTOCOL" == "both" ]; then
-    wait_for_stack "${RUNNER_NAME}_http"
-fi
-if [ "$TEST_PROTOCOL" == "non_http" ] || [ "$TEST_PROTOCOL" == "both" ]; then
-    wait_for_stack "${RUNNER_NAME}_non_http"
 fi
 
 pid1=0
@@ -128,7 +79,7 @@ if [ "$TEST_PROTOCOL" == "http" ] || [ "$TEST_PROTOCOL" == "both" ]; then
         -v $(pwd)/output:/aperturedata/test/output \
         -v "$(pwd)/aperturedb/${RUNNER_NAME}_http/ca:/ca" \
         --network=${RUNNER_NAME}_http_default \
-        -v "$(pwd)/aperturedb/${RUNNER_NAME}_http/data/aperturedb_logs":"${TESTING_LOG_PATH}" \
+        -v "$(pwd)/aperturedb/${RUNNER_NAME}_http/data/occipital_logs":"${TESTING_LOG_PATH}" \
         -v $(pwd)/run_test.sh:/aperturedata/test/run_test.sh \
         -e AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID \
         -e AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION \
@@ -147,7 +98,7 @@ if [ "$TEST_PROTOCOL" == "non_http" ] || [ "$TEST_PROTOCOL" == "both" ]; then
         -v $(pwd)/output:/aperturedata/test/output \
         -v "$(pwd)/aperturedb/${RUNNER_NAME}_non_http/ca:/ca" \
         --network=${RUNNER_NAME}_non_http_default \
-        -v "$(pwd)/aperturedb/${RUNNER_NAME}_non_http/data/aperturedb_logs":"${TESTING_LOG_PATH}" \
+        -v "$(pwd)/aperturedb/${RUNNER_NAME}_non_http/data/occipital_logs":"${TESTING_LOG_PATH}" \
         -v $(pwd)/run_test.sh:/aperturedata/test/run_test.sh \
         -e AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID \
         -e AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION \
