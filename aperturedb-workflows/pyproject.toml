@@ -9,8 +9,10 @@ authors = [
     {name = "ApertureData Engineering", email = "team@aperturedata.io"}
 ]
 dependencies = [
-    "aperturedb",
+    "aperturedb==1.0.2.*",
     "fastapi",
+    # FastAPI native telemetry passes positional arguments removed in OTel 1.46.
+    "opentelemetry-api<1.46",
     "prometheus_client",
     "requests",
     "slack_sdk",
@@ -24,7 +26,7 @@ embeddings = [
     "torch>=2.0",
     "torchvision",
     "open_clip_torch>=2.23",
-    "clip @ git+https://github.com/openai/CLIP.git",
+    "clip @ git+https://github.com/openai/CLIP.git@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6",
     "gpt4all",
     "sentence-transformers",
 ]
@@ -56,7 +58,7 @@ packages = [
 aperturedb_workflows = ["*.sh", "site/sitecustomize.py"]
 
 [tool.setuptools.dynamic]
-version = {attr = "aperturedb_workflows.__version__"}
+version = {file = "VERSION"}
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]

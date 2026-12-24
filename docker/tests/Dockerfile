@@ -33,10 +33,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # layer that survives code-only commits.
 COPY docker/tests/aperturedata/pyproject.toml /tmp/build/pyproject.toml
 COPY docker/tests/aperturedata/README.md      /tmp/build/README.md
-# Minimal stub so setuptools can resolve the editable install path and read
-# the dynamic version attribute without importing the real package.
-RUN mkdir -p /tmp/build/aperturedb && \
-    printf '__version__ = "0.0.0"\n' > /tmp/build/aperturedb/__init__.py
+# Keep the dependency cache independent of the release version.
+RUN mkdir -p /tmp/build/aperturedb && echo 0.0.0 > /tmp/build/VERSION
 RUN --mount=type=cache,target=/root/.cache/pip \
     PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} PIP_INDEX_URL=${PIP_INDEX_URL} \
     pip install -e "/tmp/build[dev]"

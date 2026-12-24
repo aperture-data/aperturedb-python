@@ -1,6 +1,5 @@
 FROM ubuntu:22.04
 ARG PIP_INDEX_URL=https://pypi.org/simple
-ARG PIP_TRUSTED_HOST=pypi.org
 
 # Updated as per the newest release.
 ENV OPENCV_VERSION=4.12.0
@@ -25,7 +24,9 @@ RUN apt-get -y install build-essential git cmake python3.10-venv\
 
 #The version of nodejs in ubuntu is very old
 #Installing the LTS as on Feb 23
-RUN cd /opt && wget https://nodejs.org/dist/${NODEJS_LTS}/node-${NODEJS_LTS}-linux-x64.tar.xz && tar xf node-${NODEJS_LTS}-linux-x64.tar.xz
+RUN cd /opt && wget https://nodejs.org/dist/${NODEJS_LTS}/node-${NODEJS_LTS}-linux-x64.tar.xz && \
+    echo "595272130310cbe12301430756f23d153f7ab95d00174c02adc11a2e3703d183  node-${NODEJS_LTS}-linux-x64.tar.xz" | sha256sum -c - && \
+    tar xf node-${NODEJS_LTS}-linux-x64.tar.xz
 ENV PATH="/opt/node-${NODEJS_LTS}-linux-x64/bin:$PATH"
 
 # Cmake determines the correct path for site packages by looking at
@@ -38,6 +39,7 @@ ENV PATH="/opt/node-${NODEJS_LTS}-linux-x64/bin:$PATH"
 RUN pip install "numpy"
 
 RUN wget -q https://github.com/opencv/opencv/archive/$OPENCV_VERSION.tar.gz && \
+    echo "44c106d5bb47efec04e531fd93008b3fcd1d27138985c5baf4eafac0e1ec9e9d  $OPENCV_VERSION.tar.gz" | sha256sum -c - && \
     tar xf $OPENCV_VERSION.tar.gz && rm $OPENCV_VERSION.tar.gz && \
     cd opencv-$OPENCV_VERSION && mkdir build && cd build && \
     cmake                                               \

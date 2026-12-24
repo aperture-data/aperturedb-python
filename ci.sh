@@ -8,60 +8,24 @@ export COMPOSE_DOCKER_CLI_BUILD=${COMPOSE_DOCKER_CLI_BUILD:-1}
 # builds (in this and other runs) can actually reuse layers via --cache-from.
 INLINE_CACHE_ARG="--build-arg BUILDKIT_INLINE_CACHE=1"
 
-source $(dirname "${0}")/version.sh
+source "$(dirname "$0")/version.sh"
 
-# Check and updates version based on release branch name
 update_version() {
-    echo "Checking versions"
-    if [[ "${BRANCH_NAME}" != "release"* ]]; then
-        echo "Not release branch - skipping version update"
+    local next=${BRANCH_NAME#release-}
+    validate_version "$next"
+    if [[ $next == "$BUILD_VERSION" ]]; then
         return
     fi
-    IFS=. read MAJOR_V MINOR_V MICRO_V <<<"${BRANCH_NAME##release-}"
-    if [ -z "${MAJOR_V}" ]; then
-        echo "Missing major version"
-        exit 1
-    fi
-    if [ -z "${MINOR_V}" ]; then
-        echo "Missing minor version"
-        exit 1
-    fi
-    if [ -z "${MICRO_V}" ]; then
-        echo "Missing micro version"
-        exit 1
-    fi
-    VERSION_BUMP=${MAJOR_V}.${MINOR_V}.${MICRO_V}
-    if [ "${BUILD_VERSION}" == "${VERSION_BUMP}" ]; then
-        echo "Versions match - skipping update"
-        return
-    fi
-    echo "Updating version ${BUILD_VERSION} to ${VERSION_BUMP}"
-    # Replace version in __init__.py
-    printf '%s\n' "%s/__version__ = .*/__version__ = \"${VERSION_BUMP}\"/g" 'x' | ex aperturedb/__init__.py
-    # The workflows runtime is released under the SDK version.
-    printf '%s\n' "%s/__version__ = .*/__version__ = \"${VERSION_BUMP}\"/g" 'x' | ex aperturedb-workflows/aperturedb_workflows/__init__.py
 
-    # Commit and push version bump
+    printf '%s\n' "$next" > VERSION
     git config --local user.name "github-actions[bot]"
     git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-    git add ./aperturedb/__init__.py ./aperturedb-workflows/aperturedb_workflows/__init__.py
-    git commit -m "Version bump: ${BUILD_VERSION} to ${VERSION_BUMP}"
-    git push --set-upstream origin ${BRANCH_NAME}
-    BUILD_VERSION=${VERSION_BUMP}
+    git commit -m "Release Python SDK $next" -- VERSION
+    git push --set-upstream origin "$BRANCH_NAME"
+    BUILD_VERSION=$next
 }
 
-# Fetch branch
-if [ -z ${BRANCH_NAME+x} ]
-then
-    BRANCH_NAME=$(git rev-parse --abbrev-ref HEAD)
-fi
-
-# Fetch branch
-if [ -z ${COMMIT_HASH+x} ]
-then
-    COMMIT_HASH=$(git rev-parse HEAD)
-fi
-
+BRANCH_NAME=${BRANCH_NAME-$(git rev-parse --abbrev-ref HEAD)}
 echo "Branch: ${BRANCH_NAME}"
 if [ -z "${BRANCH_NAME}" ]
 then
@@ -69,20 +33,11 @@ then
     exit 0
 fi
 
-# Set default version to develop
-BUILD_VERSION=develop
-
-# Trigger read version
-read_version
-echo "Build version: ${BUILD_VERSION}"
-
-if [ "${UPDATE_BRANCH}" == "true" ]
-then
-    # Trigger update version
+if [[ ${UPDATE_BRANCH:-} == true && $BRANCH_NAME == release-* ]]; then
     update_version
-else
-    echo "UPDATE_BRANCH is not set"
 fi
+COMMIT_HASH=${COMMIT_HASH-$(git rev-parse HEAD)}
+echo "Build version: $BUILD_VERSION"
 
 # Set image extension according to branch
 if [ "${BRANCH_NAME}" == 'main' ]
@@ -105,25 +60,28 @@ then
 fi
 echo "Repository: ${DOCKER_REPOSITORY}"
 
+# Stage only the client inputs. stack.sh owns the per-project server files.
+stage_tests(){
+    mkdir -p docker/tests/aperturedata
+    mkdir -p qualification
+    rm -f "$tests_iid"
+    cp -r VERSION aperturedb examples pyproject.toml README.md docker/tests/aperturedata
+    mkdir -m 777 -p docker/tests/aperturedata/test/aperturedb
+    cp -r test/*.py test/*.sh test/input docker/tests/aperturedata/test
+}
+
 build_tests(){
     # The tests run from the local :latest; only the build cache is pushed.
     TESTS_IMAGE=${DOCKER_REPOSITORY}/aperturedb-python-tests:latest
     CACHE_IMAGE=${DOCKER_REPOSITORY}/aperturedb-python-tests:cache
-    mkdir -p docker/tests/aperturedata
-    # test/stack.sh creates each test stack's files; clear any left by earlier runs.
-    sudo rm -rf test/aperturedb
-    cp -r aperturedb examples pyproject.toml README.md docker/tests/aperturedata
-    mkdir -m 777 -p docker/tests/aperturedata/test/aperturedb
-    cp -r test/*.py test/*.sh test/input docker/tests/aperturedata/test
-
     echo "Building image ${TESTS_IMAGE}"
     docker pull ${CACHE_IMAGE} || true
-    docker build ${INLINE_CACHE_ARG} --build-arg PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} --build-arg PIP_INDEX_URL=${PIP_INDEX_URL}  -t ${TESTS_IMAGE} --cache-from ${CACHE_IMAGE} -f docker/tests/Dockerfile .
+    docker build ${INLINE_CACHE_ARG} --iidfile "$tests_iid" --build-arg PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} --build-arg PIP_INDEX_URL=${PIP_INDEX_URL}  -t ${TESTS_IMAGE} --cache-from ${CACHE_IMAGE} -f docker/tests/Dockerfile .
     # Push the cache so --cache-from works across runners and cold starts.
     # Skipped on PR runs (NO_PUSH=true) to avoid polluting the registry with PR images.
     if [ "${NO_PUSH}" != "true" ]
     then
-        docker tag ${TESTS_IMAGE} ${CACHE_IMAGE}
+        docker tag "$(cat "$tests_iid")" "${CACHE_IMAGE}"
         docker push ${CACHE_IMAGE}
     fi
 }
@@ -131,7 +89,7 @@ build_tests(){
 build_complete(){
     COMPLETE_IMAGE=${DOCKER_REPOSITORY}/aperturedb-python-tests:complete
     mkdir -p docker/complete/aperturedata
-    cp -r aperturedb pyproject.toml README.md LICENSE docker/complete/aperturedata
+    cp -r VERSION aperturedb pyproject.toml README.md LICENSE docker/complete/aperturedata
 
     echo "Building image ${COMPLETE_IMAGE}"
     docker build --build-arg PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} --build-arg PIP_INDEX_URL=${PIP_INDEX_URL}  -t ${COMPLETE_IMAGE} --cache-from ${COMPLETE_IMAGE} -f docker/complete/Dockerfile .
@@ -167,33 +125,40 @@ build_notebook_dependencies_image(){
     fi
 }
 
+# Develop still builds both notebooks and publishes coverage to ECR.
+push_aux_image_to_hub(){
+    if [[ $BRANCH_NAME != develop && ${NO_PUSH:-} != true ]]; then
+        docker push "$1"
+    fi
+}
+
 # Build notebook image
 build_notebook_image(){
-    NOTEBOOK_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook${IMAGE_EXTENSION_WITH_VERSION}
+    local suffix=$IMAGE_EXTENSION_WITH_VERSION
+    if [[ -n ${NOTEBOOK_TAG:-} ]]; then
+        suffix=:$NOTEBOOK_TAG
+    fi
+    NOTEBOOK_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook${suffix}
     mkdir -p docker/notebook/aperturedata
-    cp -r aperturedb pyproject.toml LICENSE README.md docker/notebook/aperturedata
+    cp -r VERSION aperturedb pyproject.toml LICENSE README.md docker/notebook/aperturedata
     # Infra moves dev and latest from the versioned images; latest is only a cache here.
     CACHE_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook:latest
-    CPU_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook-cpu${IMAGE_EXTENSION_WITH_VERSION}
+    CPU_IMAGE=${DOCKER_REPOSITORY}/aperturedb-notebook-cpu${suffix}
     docker pull ${CACHE_IMAGE} || true
     echo "Building image ${NOTEBOOK_IMAGE}"
     docker build ${INLINE_CACHE_ARG} --build-arg PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} --build-arg PIP_INDEX_URL=${PIP_INDEX_URL}  -t ${NOTEBOOK_IMAGE} --cache-from ${CACHE_IMAGE} -f docker/notebook/Dockerfile .
     docker build -t ${CPU_IMAGE} -f docker/notebook/Dockerfile.cpu .
-    if [ "${NO_PUSH}" != "true" ]
-    then
-        docker push "$NOTEBOOK_IMAGE"
-        docker push "$CPU_IMAGE"
-    fi
+    push_aux_image_to_hub "$NOTEBOOK_IMAGE"
+    push_aux_image_to_hub "$CPU_IMAGE"
 }
 
 build_coverage_image(){
     COV_IMAGE=${DOCKER_REPOSITORY}/aperturedb-python-coverage${IMAGE_EXTENSION_WITH_VERSION}
     echo "Building image ${COV_IMAGE}"
     docker build -t ${COV_IMAGE} -f coverage/Dockerfile .
+    push_aux_image_to_hub "$COV_IMAGE"
     if [ "${NO_PUSH}" != "true" ]
     then
-        docker push ${COV_IMAGE}
-
         ECR_REPO_NAME=aperturedb-python-coverage
         COV_IMAGE=${DOCKER_REPOSITORY}/${ECR_REPO_NAME}${IMAGE_EXTENSION_WITH_VERSION}
         ECR_NAME=${ECR_REPO_NAME}:${BUILD_VERSION}
@@ -216,7 +181,37 @@ push_aws_ecr(){
     docker push 684446431133.dkr.ecr.${REGION}.amazonaws.com/${DST_IMAGE}
 }
 
-if [ "${RUN_TESTS}" == "true" ] || [ "${BUILD_DEPENDENCIES}" == "true" ]
+# Run a step in the background and prefix each line it prints with the step's name.
+start_job(){
+    local name=$1
+    shift
+    { "$@" 2>&1 | prefix_lines "${name}"; exit "${PIPESTATUS[0]}"; } &
+}
+
+prefix_lines(){
+    local line
+    while IFS= read -r line || [ -n "${line}" ]; do
+        printf '[%s] %s\n' "$1" "${line}"
+    done
+}
+
+# Stop processes and their children, children first.
+kill_tree(){
+    local pid
+    for pid in "$@"; do
+        kill_tree $(pgrep -P "${pid}" || true)
+        kill "${pid}" 2> /dev/null || true
+    done
+}
+
+# On an early exit, stop the steps still running and remove the test stack.
+stop_test_jobs(){
+    kill_tree $(jobs -pr)
+    wait || true
+    "${REPO_DIR}/test/run_compatibility_container.sh" down || true
+}
+
+if [ "${RUN_TESTS}" != "true" ] && [ "${BUILD_DEPENDENCIES}" == "true" ]
 then
     build_notebook_dependencies_image
 fi
@@ -231,20 +226,47 @@ then
     # large amount of work that would otherwise be discarded.
     BUILD_AUX_IMAGES=${BUILD_AUX_IMAGES:-true}
 
-    if [ "${BUILD_AUX_IMAGES}" == "true" ]
-    then
-        build_notebook_image
-    fi
-    build_tests
+    build_notebook_images(){
+        if [[ $BUILD_AUX_IMAGES == true || ${BUILD_DEPENDENCIES:-} == true ]]; then
+            build_notebook_dependencies_image
+        fi
+        if [[ $BUILD_AUX_IMAGES == true ]]; then
+            build_notebook_image
+        fi
+    }
 
+    # The test stack, the test image and the notebook images do not depend on
+    # each other, so they start together. The tests wait only for the stack and
+    # the test image.
+    REPO_DIR=$(pwd)
+    tests_iid="$REPO_DIR/qualification/sdk-tests.iid"
+    stage_tests
+    trap stop_test_jobs EXIT
+    start_job stack test/run_compatibility_container.sh up
+    stack_job=$!
+    start_job tests-image build_tests
+    tests_image_job=$!
+    start_job notebook build_notebook_images
+    notebook_job=$!
+
+    wait "${tests_image_job}"
+    wait "${stack_job}"
+
+    # A concurrent runner may have moved the local :latest tag by now.
+    tests_image=$(cat "$tests_iid")
+    [[ $tests_image =~ ^sha256:[0-9a-f]{64}$ ]]
     pushd "test"
-    ./run_compatibility_container.sh
+    SDK_TEST_IMAGE="$tests_image" ./run_compatibility_container.sh test
+    ./run_compatibility_container.sh down
     if [ "${BUILD_AUX_IMAGES}" == "true" ]
     then
         build_coverage_image
     fi
     rm -rf "./output/"
     popd
+
+    wait "${notebook_job}"
+    trap - EXIT
 fi
 
 

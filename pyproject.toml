@@ -14,17 +14,15 @@ authors = [
 ]
 
 dependencies = [
-    # Pin to the bridge version.
-    # https://github.com/tensorflow/tensorflow/issues/60320
-    'protobuf >=3.20.3,<7.0.0',
     #Folllowing is needed parallel loaders, and basic things for
     # making the notebooks.
-    'requests', 'boto3', 'packaging>=21',
+    'requests', 'boto3', 'packaging>=21', 'protobuf>=4.22',
     # https://github.com/Kaggle/kaggle-api/issues/611
     'numpy<2; python_version<"3.9.0"', 'numpy', 'distributed',
     'matplotlib', 'pandas', 'kaggle!=1.6.15', 'google-cloud-storage',
     'ipython', 'dask[complete]', 'ipywidgets', 'pydantic>=2.6.0', 'devtools', 'typer',
     "opencv-python-headless",
+    "shapely>=2.0",
     # Pinning this to resolve test errors temporarily
     'ipywidgets==8.0.4',
     'keepalive-socket==0.0.1',
@@ -41,9 +39,6 @@ aperturedb = "aperturedb"
 
 [project.optional-dependencies]
 langchain = ["langchain-core>=0.3,<2"]
-speedups = [
-    "pybase64",
-]
 # TensorFlow 2.22's dataset iterator needs the NumPy 2 C API, while
 # facenet-pytorch requires NumPy 1.x in all three ML extras.
 notebook = [
@@ -88,4 +83,4 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.dynamic]
-version = {attr = "aperturedb.__version__"}
+version = {file = "VERSION"}
