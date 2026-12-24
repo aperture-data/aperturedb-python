@@ -7,7 +7,6 @@ from aperturedb.Constraints import predicate, to_expression
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.DescriptorEngines import engines_object
 from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_KINDS, connection_selector,
-                                            descriptor_selector, descriptor_set_indexes, is_legacy,
                                             schema_for_display, vector_index_commands)
 from tqdm import tqdm
 from aperturedb.Connector import Connector
@@ -32,10 +31,6 @@ except:
 logger = logging.getLogger(__name__)
 
 DEFAULT_METADATA_BATCH_SIZE = 100_000
-
-# These ordered indexes are owned by the 0.20 descriptor manager.
-DESCRIPTOR_INDEXES = {("_DescriptorSet", "_name"), ("_Descriptor", "_set_name"),
-                      ("_Descriptor", "_create_txn")}
 
 # Use text symbols supported by common Graphviz fonts.
 TYPE_SYMBOLS = {
@@ -431,7 +426,7 @@ class Utils(object):
 
     def _index_selector(self, target, class_name):
         if (isinstance(class_name, str) and ":" in class_name and
-                not isinstance(target, dict) and target != "connection" and not is_legacy(self.client)):
+                not isinstance(target, dict) and target != "connection"):
             object_type, application_class = class_name.split(":", 1)
             targets = set(OBJECT_TYPES.values()) - {"connection"}
             if object_type in targets:
@@ -510,9 +505,9 @@ class Utils(object):
     def create_connection_index(self, class_name: str | dict, property_key, property_type=None,
                                 *, target: dict | None = None):
         """
-        Create an index for a connection class. On 0.20 pass the class name.
-        On 1.0 pass a class_name dictionary with src, connection and dst names
-        and a target dictionary with src and dst types.
+        Create an index for a connection class. Pass a class_name dictionary
+        with src, connection and dst names and a target dictionary with src
+        and dst types.
         See [CreateIndex](/query-reference/commands/indexes/CreateIndex) in the ApertureDB documentation for more information.
         """
 
@@ -521,8 +516,7 @@ class Utils(object):
             logger.warning(f"'property_type' will be deprecated in the future")
             logger.warning(f"Please remove 'property_type' parameter")
 
-        selector = connection_selector(
-            class_name, target, legacy=is_legacy(self.client))
+        selector = connection_selector(class_name, target)
         try:
             self.execute([{"CreateIndex": {**selector, "property": property_key,
                                            "kind": "ordered"}}], success_statuses=[0, 2])
@@ -544,8 +538,7 @@ class Utils(object):
         supplied to create_connection_index.
         See [RemoveIndex](/query-reference/commands/indexes/RemoveIndex) in the ApertureDB documentation for more information.
         """
-        selector = connection_selector(
-            class_name, target, legacy=is_legacy(self.client))
+        selector = connection_selector(class_name, target)
         try:
             self.execute([{"RemoveIndex": {**selector, "property": property_key,
                                            "kind": "ordered"}}], success_statuses=[0, 2])
@@ -680,7 +673,7 @@ class Utils(object):
                 engines or ["HNSW"])
         try:
             query = vector_index_commands(class_name, dimensions, metric,
-                                          configured, metadata, legacy=is_legacy(self.client))
+                                          configured, metadata)
             self.execute(query, success_statuses=[0, 2])
         except Exception:
             return False
@@ -692,9 +685,8 @@ class Utils(object):
         """
         Create a descriptor search space: a vector index on a descriptor class.
 
-        On 0.20, engines and properties belong to the descriptor set.
-        On 1.0, each engine gets an index on the named descriptor class,
-        with ``properties`` as index metadata.
+        Each engine gets an index on the named descriptor class, with
+        ``properties`` as index metadata.
 
         Args:
             name (str): The name of the descriptor set.
@@ -711,8 +703,6 @@ class Utils(object):
 
     def get_vector_indexes(self, class_name: Optional[str] = None) -> List[dict]:
         """Read the vector indexes on descriptor classes, one entry per index kind."""
-        if is_legacy(self.client):
-            return descriptor_set_indexes(self.client, class_name)
         return [index for index in self.get_indexes(target="descriptor", class_name=class_name,
                                                     property_key="_blob")
                 if index["kind"] in VECTOR_KINDS]
@@ -724,10 +714,6 @@ class Utils(object):
         Returns:
             count: The number of descriptor sets in the database.
         """
-        if is_legacy(self.client):
-            response, _ = self.execute(
-                [{"FindDescriptorSet": {"results": {"count": True}}}])
-            return response[0]["FindDescriptorSet"]["count"]
         return len(self.get_descriptorset_list())
 
     def get_descriptorset_list(self) -> List[str]:
@@ -737,10 +723,6 @@ class Utils(object):
         Returns:
             sets (list of str): The list of descriptor sets in the database.
         """
-        if is_legacy(self.client):
-            response, _ = self.execute(
-                [{"FindDescriptorSet": {"results": {"list": ["_name"]}}}])
-            return [row["_name"] for row in response[0]["FindDescriptorSet"].get("entities") or []]
         return list(dict.fromkeys(index["class"] for index in self.get_vector_indexes()))
 
     def remove_descriptorset(self, set_name: str) -> bool:
@@ -759,10 +741,6 @@ class Utils(object):
             success (bool): True if the operation was successful, False otherwise.
         """
         try:
-            if is_legacy(self.client):
-                self.execute(
-                    [{"DeleteDescriptorSet": {"with_name": set_name}}])
-                return True
             key = set_name.casefold()
 
             def selected(kind, name):
@@ -958,8 +936,7 @@ class Utils(object):
             total (int): The number of descriptors in the set.
         """
         response, _ = self.execute([{"FindDescriptor": {
-            **descriptor_selector(set_name, legacy=is_legacy(self.client)),
-            "results": {"count": True}}}])
+            "with_class": set_name, "results": {"count": True}}}])
         return response[0]["FindDescriptor"]["count"]
 
     def get_indexes(self, target: str | dict | None = None, class_name: str | dict | None = None,
@@ -981,7 +958,7 @@ class Utils(object):
                 "kind", "params" and the reported "disabled" state.
         """
         target, class_name = self._index_selector(target, class_name)
-        if target == "connection" and not is_legacy(self.client):
+        if target == "connection":
             target = {}
         if isinstance(target, dict) and isinstance(class_name, str):
             class_name = {"connection": class_name}
@@ -1034,11 +1011,7 @@ class Utils(object):
             success (bool): True if the operation was successful, False otherwise.
         """
         def removable():
-            legacy = is_legacy(self.client)
             for index in self.get_indexes():
-                if (legacy and index["target"] == "entity" and index["kind"] == "ordered"
-                        and (index["class"], index["property"]) in DESCRIPTOR_INDEXES):
-                    continue
                 yield _index_command_selector(index)
 
         try:
@@ -1064,23 +1037,19 @@ class Utils(object):
             success (bool): True if the operation was successful, False otherwise.
         """
         try:
-            legacy = is_legacy(self.client)
-            indexes = [] if legacy else self.get_vector_indexes()
+            indexes = self.get_vector_indexes()
             # Native Delete commands require an explicit selector.
             # This reserved ID cannot identify a stored object.
             query = [{"Delete" + name: {
                 "constraints": predicate("_uniqueid", "!=", "0.0.0")
             }} for name in (
                 "Connection", "Image", "Video", "Blob", "Clip", "BoundingBox",
-                "Polygon", "Frame", "DescriptorSet" if legacy else "Descriptor", "Entity")]
+                "Polygon", "Frame", "Descriptor", "Entity")]
             query.extend({"RemoveIndex": {
                 key: index[key] for key in ("target", "class", "property", "kind")
             }} for index in indexes)
             self.execute(query, success_statuses=[0, 2])
             schema = self.get_schema()
-            if legacy:
-                return not any((schema.get(section) or {}).get("returned")
-                               for section in ("entities", "connections"))
             return all(entry.get("matched", 0) == 0
                        for section in ("nodes", "edges")
                        for entry in schema.get(section) or [])
@@ -1110,15 +1079,22 @@ class Utils(object):
         created = response[0]["GenerateToken"]
         return created['token']
 
-    def _update_tokens(self, user: str, operation: str, token: str) -> None:
-        command = "UpdateUser" if is_legacy(self.client) else "AlterUser"
-        self.execute([{command: {"username": user, operation: [token]}}])
-
     def assign_token(self, user: str, token: str) -> None:
-        self._update_tokens(user, "add_tokens", token)
+        assign_token_query = [
+            {"AlterUser": {"username": user, "add_tokens": [token]}}]
+
+        try:
+            response, _ = self.execute(assign_token_query)
+        except Exception as e:
+            raise Exception(f"Error assigning token: {e}")
 
     def remove_token(self, user: str, token: str) -> None:
-        self._update_tokens(user, "remove_tokens", token)
+        remove_token_query = [
+            {"AlterUser": {"username": user, "remove_tokens": [token]}}]
+        try:
+            response, _ = self.execute(remove_token_query)
+        except Exception as e:
+            raise Exception(f"Error removing token: {e}")
 
 
 def create_connector(name=None, key=None):

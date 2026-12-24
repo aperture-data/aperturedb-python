@@ -56,9 +56,9 @@ class QueryInput:
                     "Use a command name and an object of parameters.", local)
             if name in ("AddImage", "AddVideo", "AddBlob"):
                 expected += "url" not in body
-            elif name in ("FindDescriptor", "FindDescriptorBatch"):
+            elif name == "FindDescriptor":
                 expected += "k_neighbors" in body
-            elif name in ("AddDescriptor", "ClassifyDescriptor"):
+            elif name == "AddDescriptor":
                 expected += 1
 
         # A combined count cannot detect a missing blob in one input and an
@@ -142,10 +142,7 @@ class QueryError(Exception):
         else:
             message = messages.get(
                 code, code.replace("_", " ").capitalize() + ".")
-        detail = {"code": code, "info": header.get("info", message)}
-        if "command_status" in header:
-            detail["status"] = header["command_status"]
-        return cls(detail, **kwargs).with_header(header)
+        return cls({"code": code, "info": message}, **kwargs).with_header(header)
 
     def with_header(self, header):
         self.query_status = header["status"]

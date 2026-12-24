@@ -11,8 +11,7 @@ This SDK includes comprehensive utilities to efficiently ingest and retrieve dat
 
 ## Connecting and querying
 
-Install `aperturedb==1.0.2.*` for applications that connect to ApertureDB
-0.20.0 and 1.0.0. The connector selects the protocol before signing in.
+ApertureDB Python 1.0.3 uses query protocol version 3 with ApertureDB 1.0.0.
 The default `Connector` uses native TCP with TLS. For HTTPS use `ConnectorRest`
 or a profile with `use_rest=True`. Connect to the public proxy in either case.
 
@@ -26,9 +25,8 @@ connection drops, check what was saved before retrying.
 how to interpret an error code, locate a failed command by zero-based
 index, and opt in to retrying independent inputs after a confirmed rejection.
 
-SDK helpers and loaders select command forms for the connected server.
-Write raw commands and custom query generators for the server you use.
-On 0.20.0, use descriptor sets. On 1.0.0, supply class names on inserts and use
+SDK helpers and loaders generate ApertureDB 1.0 commands, and custom query
+generators must do the same. Supply application class names on inserts and use
 native vector indexes. `AddConnection` takes a connection name and source and
 destination references. Grouped connection selectors put class names under
 `class` and endpoint types under `target`.
@@ -49,13 +47,13 @@ The SDK is designed for modern ML workflows and offers seamless integrations wit
 To install the SDK in a standard virtual environment with all core integrations (such as PyTorch and TensorFlow support):
 
 ```bash
-pip install "aperturedb[complete]==1.0.2.*"
+pip install "aperturedb[complete]"
 ```
 
 To install just the base client without optional deep learning extras:
 
 ```bash
-pip install "aperturedb==1.0.2.*"
+pip install aperturedb
 ```
 
 For a release, change only the root `VERSION` file. The SDK and workflows
@@ -63,15 +61,17 @@ wheels, Git tag, and docs use its three-part version. Infra adds a fourth
 number on PyPI when the package contents change under an existing version.
 
 CI builds can install the promoted wheel from Docker Hub with ORAS. SDK main
-publishes the versioned artifact first (for example, `1.0.2`). That tag is
+publishes the versioned artifact first (for example, `1.0.3`). That tag is
 available as soon as the SDK release completes. Infra assigns `latest` to the
 wheel and publishes it to PyPI when the component reaches main.
 
-Use a Python base image and install the versioned wheel with ORAS and pip.
+After the first wheel promotion, Dockerfiles that used
+`FROM aperturedata/aperturedb-python:latest` need a Python base image. Pull the
+wheel with ORAS and install it into that environment.
 
 ```bash
 wheel_dir=$(mktemp -d)
-oras pull registry-1.docker.io/aperturedata/aperturedb-python:1.0.2 -o "$wheel_dir"
+oras pull registry-1.docker.io/aperturedata/aperturedb-python:latest -o "$wheel_dir"
 python -m pip install "$wheel_dir"/aperturedb-*-py3-none-any.whl
 ```
 
@@ -82,8 +82,7 @@ If the server rejects a session before running a query, the SDK renews it and
 retries that query once. If credentials are rejected, the query raises an
 exception.
 
-On 0.20.0, the SDK renews a session with its refresh token.
-On 1.0.0, the SDK exchanges a password or assigned personal token (`adbp_`) for a signed
+The SDK exchanges a password or assigned personal token (`adbp_`) for a signed
 token. Set `token_lifetime` (seconds) on the connector or `Configuration` to choose how
 long each token stays valid; without it, tokens never expire. The SDK
 signs in again shortly before the token expires, and when the server reports

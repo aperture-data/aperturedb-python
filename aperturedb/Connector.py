@@ -43,7 +43,6 @@ from types import SimpleNamespace
 from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 
-from aperturedb import _protocol_v1
 from aperturedb._query_wire import (
     BufferedInput, ProtocolError, QueryResponse, PROTOCOL_VERSION, PREFIX, MAX_HEADER,
     MAX_BLOBS, native_response)
@@ -80,9 +79,9 @@ def _session_expiry_offset() -> int:
 @dataclass
 class Session():
     """
-    The session shared by a connector and its clones.
+    The signed token shared by a connector and its clones.
 
-    For a signed token its lifetime (``session_token_ttl``) is the ``token_lifetime`` the client
+    Its lifetime (``session_token_ttl``) is the ``token_lifetime`` the client
     asked for. Without one the token never expires, and the lifetime is None.
     """
 
@@ -102,25 +101,6 @@ class Session():
             return False
 
         return True
-
-
-@dataclass
-class _RefreshableSession(Session):
-    refresh_token: str = field(default="", repr=False)
-    refresh_ttl: int = 0
-
-    @classmethod
-    def from_result(cls, detail, started):
-        token = detail.get("session_token")
-        refresh = detail.get("refresh_token")
-        ttl = detail.get("session_token_expires_in")
-        refresh_ttl = detail.get("refresh_token_expires_in")
-        if (not isinstance(token, str) or not token or
-                not isinstance(refresh, str) or not refresh or
-                type(ttl) is not int or ttl <= 0 or
-                type(refresh_ttl) is not int or refresh_ttl <= 0):
-            raise ProtocolError("Invalid session token pair")
-        return cls(token, ttl, started, refresh, refresh_ttl)
 
 
 class Connector(object):
@@ -181,7 +161,6 @@ class Connector(object):
         Constructor for the Connector class.
         """
         self.connected = False
-        self._protocol_version = None
         self.response, self.blobs = None, []
         self.response_header = None
         self.last_query_time = 0
@@ -233,12 +212,6 @@ class Connector(object):
         self.should_authenticate = authenticate
         if connect:
             self.connect()
-
-    @property
-    def protocol_version(self) -> int:
-        """Resolve the endpoint before building server-specific commands."""
-        self._ensure_connection()
-        return self._protocol_version
 
     def authenticate(self, shared_data, user, password, token):
         """
@@ -295,10 +268,7 @@ class Connector(object):
             raise Exception(
                 "Either password or token must be specified for authentication")
         lifetime = self._token_lifetime()
-        legacy = self.protocol_version == _protocol_v1.VERSION
-        if legacy and lifetime is not None:
-            raise ValueError("token_lifetime requires ApertureDB 1.0")
-        if not legacy and not password and not token.startswith(PERSONAL_TOKEN_PREFIX):
+        if not password and not token.startswith(PERSONAL_TOKEN_PREFIX):
             if lifetime is not None:
                 raise ValueError(
                     "A configured signed token keeps the lifetime it was created with")
@@ -342,10 +312,6 @@ class Connector(object):
                              input_command_index=0).with_header(response.header)
         if session_info["status"] != STATUS_OK:
             raise ProtocolError("Unexpected status from Authenticate")
-        if legacy:
-            self.shared_data.session = _RefreshableSession.from_result(
-                session_info, started)
-            return
         signed_token = session_info.get("token")
         if not isinstance(signed_token, str) or not signed_token:
             raise ProtocolError(
@@ -370,7 +336,7 @@ class Connector(object):
                 return False
         return isinstance(query, (list, tuple)) and len(query) == 1 and \
             isinstance(query[0], dict) and \
-            ("Authenticate" in query[0] or "RefreshToken" in query[0])
+            "Authenticate" in query[0]
 
     def _renew_session(self, rejected_session=None, rejection=None):
         with self.shared_data.lock:
@@ -381,35 +347,10 @@ class Connector(object):
                 # we waited for the lock or for a rejected query's response.
                 # A configured signed token cannot be exchanged at login.
                 # Preserve the server's rejection for the caller.
-                if isinstance(session, _RefreshableSession) and self.protocol_version == _protocol_v1.VERSION:
-                    if self._refresh_session(session):
-                        return
-                elif rejection is not None and not self.config.password and not (
+                if rejection is not None and not self.config.password and not (
                         self.token or "").startswith(PERSONAL_TOKEN_PREFIX):
                     raise QueryError.from_header(rejection.header)
                 self._login_again()
-
-    def _refresh_session(self, session):
-        started = time.time()
-        if started >= session.session_started + session.refresh_ttl:
-            return False
-        response, blobs = self._query(
-            [{"RefreshToken": {"refresh_token": session.refresh_token}}])
-        if blobs:
-            raise ProtocolError(
-                "Unexpected output blobs during session renewal")
-        if response.header["status"] == 401:
-            return False
-        if response.header["status"] != 200:
-            raise QueryError.from_header(response.header)
-        if len(response) != 1 or not isinstance(response[0], dict):
-            raise ProtocolError("Invalid RefreshToken response")
-        detail = response[0].get("RefreshToken")
-        if not isinstance(detail, dict) or detail.get("status") != STATUS_OK:
-            raise ProtocolError("Invalid RefreshToken result")
-        self.shared_data.session = _RefreshableSession.from_result(
-            detail, started)
-        return True
 
     def _login_again(self):
         # The caller already holds the shared lock.
@@ -439,28 +380,18 @@ class Connector(object):
             self.context.load_default_certs(ssl.Purpose.SERVER_AUTH)
         return self.context
 
-    def _open_socket(self):
+    def _connect(self):
         connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.conn = connection
-        connection.setsockopt(socket.SOL_TCP, socket.TCP_NODELAY, 1)
-        if self.use_keepalive:
-            keepalive.set(connection)
-        if sys.platform.startswith('linux'):
-            connection.setsockopt(
-                socket.SOL_TCP, socket.TCP_QUICKACK, 1)
-        connection.settimeout(10)
-        connection.connect((self.host, self.port))
-        return connection
-
-    def _connect(self):
         try:
-            connection = self._open_socket()
-            if _protocol_v1.negotiate(connection, self.use_ssl):
-                version = _protocol_v1.VERSION
-            else:
-                self._close_transport()
-                connection = self._open_socket()
-                version = PROTOCOL_VERSION
+            connection.setsockopt(socket.SOL_TCP, socket.TCP_NODELAY, 1)
+            if self.use_keepalive:
+                keepalive.set(connection)
+            if sys.platform.startswith('linux'):
+                connection.setsockopt(
+                    socket.SOL_TCP, socket.TCP_QUICKACK, 1)
+            connection.settimeout(10)
+            connection.connect((self.host, self.port))
             if self.use_ssl:
                 context = self._build_ssl_context()
                 connection = context.wrap_socket(
@@ -469,7 +400,6 @@ class Connector(object):
                 self.conn = connection
             connection.settimeout(None)
             self._wire_input = BufferedInput(connection.recv)
-            self._protocol_version = version
             self.connected = True
         except BaseException:
             self._close_transport()
@@ -511,9 +441,6 @@ class Connector(object):
         session = self.shared_data.session
         token = "" if session is None else session.session_token
         limit = self._message_limit()
-        if self._protocol_version == _protocol_v1.VERSION:
-            return _protocol_v1.query(self.conn, self._wire_input, query_str,
-                                      blobs, token, limit, release)
         metadata = {"version": PROTOCOL_VERSION}
         if token:
             metadata["token"] = token

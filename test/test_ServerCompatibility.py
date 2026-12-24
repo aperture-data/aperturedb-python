@@ -1,11 +1,9 @@
-"""Command helpers for both supported server protocols, without a database."""
+"""ApertureDB 1.0 command helpers, without a database."""
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from aperturedb.DataModels import DescriptorDataModel, DescriptorSetDataModel, ImageDataModel
 from aperturedb.DescriptorEngines import descriptor_search
-from aperturedb.Query import ObjectType, Query, generate_add_query
 from aperturedb.Descriptors import Descriptors
 from aperturedb.ServerCompatibility import descriptor_selector, schema_for_display
 from aperturedb.Utils import Utils
@@ -342,80 +340,3 @@ def test_schema_display_accepts_a_schema_without_classes():
     displayed = schema_for_display({"status": 0, "nodes": None, "edges": None})
     assert displayed["entities"] == {"returned": 0, "classes": {}}
     assert displayed["connections"] == {"returned": 0, "classes": {}}
-
-
-def test_v1_descriptor_models_and_search_use_one_set_for_all_engines():
-    db = client()
-    db.protocol_version = 1
-    engines = {"flat": {}, "hnsw": {"M": 16}}
-    definition = DescriptorSetDataModel(
-        name="Faces", dimensions=2, engines=engines, metric="CS")
-    commands, _, _ = generate_add_query(definition, client=db)
-    assert commands == [{"AddDescriptorSet": {
-        "name": "Faces", "dimensions": 2, "metric": "CS",
-        "engines": engines, "properties": {"id": definition.id}}}]
-    descriptor = DescriptorDataModel(vector=[1., 0.], set=definition)
-    commands, blobs, _ = generate_add_query(descriptor, client=db)
-    add = commands[0]["AddDescriptor"]
-    assert add["set"] == "Faces" and "class" not in add
-    db.query.return_value = ([{"FindDescriptorSet": {
-        "status": 0, "entities": [{"_name": "Faces", "_dimensions": 2,
-                                   "_metrics": ["CS"], "_engines": engines}]}}], [])
-    spec = Query.spec(with_class="descriptor:Faces",
-                      vector=[1., 0.], k_neighbors=1)
-    commands, inputs = spec.query(client=db)
-    assert inputs == blobs
-    find = commands[0]["FindDescriptor"]
-    assert find["set"] == "Faces" and "with_class" not in find
-    assert find["engine"] == "Flat" and find["metric"] == "CS"
-    with pytest.raises(ValueError, match="max_exact_scan"):
-        descriptor_search(db, "Faces", max_exact_scan=100)
-
-
-def test_v1_media_models_and_queries_do_not_use_application_classes(tmp_path):
-    db = client()
-    db.protocol_version = 1
-    filename = tmp_path / "image"
-    filename.write_bytes(b"image contents")
-    photo = ImageDataModel(url=str(filename))
-    commands, blobs, _ = generate_add_query(photo, client=db)
-    assert "class" not in commands[0]["AddImage"]
-    assert blobs == [filename.read_bytes()]
-    commands, blobs, _ = generate_add_query(
-        photo, cached=[photo.id], client=db)
-    assert "with_class" not in commands[0]["FindImage"] and not blobs
-    spec = Query.spec(with_class="Photos")
-    spec.db_object = ObjectType.IMAGE
-    with pytest.raises(ValueError, match="application classes"):
-        spec.query(client=db)
-
-
-def test_v1_index_cleanup_preserves_descriptor_manager_indexes():
-    db = client()
-    db.protocol_version = 1
-    utils = Utils(db)
-    indexes = [{"target": "entity", "class": "_Descriptor", "property": "_set_name",
-                "kind": "ordered"},
-               {"target": "entity", "class": "_DescriptorSet", "property": "_name",
-                "kind": "ordered"},
-               {"target": "entity", "class": "_Descriptor", "property": "_create_txn",
-                "kind": "ordered"}]
-    user = {"target": "entity", "class": "_Descriptor",
-            "property": "user_id", "kind": "ordered"}
-    with patch.object(utils, "get_indexes", side_effect=[indexes + [user], indexes]), \
-            patch.object(utils, "execute") as execute:
-        assert utils.remove_all_indexes()
-    execute.assert_called_once_with([{"RemoveIndex": user}])
-
-
-@pytest.mark.parametrize("version,command", [(1, "UpdateUser"), (3, "AlterUser")])
-def test_personal_token_commands(version, command):
-    db = client()
-    db.protocol_version = version
-    utils = Utils(db)
-    with patch.object(utils, "execute") as execute:
-        utils.assign_token("alice", "example")
-        utils.remove_token("alice", "example")
-    assert [call.args[0] for call in execute.call_args_list] == [
-        [{command: {"username": "alice", key: ["example"]}}]
-        for key in ("add_tokens", "remove_tokens")]

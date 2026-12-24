@@ -1,6 +1,6 @@
 import logging
 from aperturedb.CSVParser import CSVParser, CONSTRAINTS_PREFIX
-from aperturedb.Query import ObjectType, QueryBuilder
+from aperturedb.Query import QueryBuilder
 from aperturedb.ServerCompatibility import connection_selector
 from aperturedb.Constraints import predicate
 
@@ -71,22 +71,18 @@ class ConnectionDataCSV(CSVParser):
         self.dst_key = self.header[2].split("@")[1].split(".")[0]
         self.command = "AddConnection"
 
-    def _index_selector(self, name):
-        if self._legacy:
-            return connection_selector(name, None, legacy=True)
+    def get_indices(self):
         src_type, src_class = self._endpoint(self.src_class)
         dst_type, dst_class = self._endpoint(self.dst_class)
-        return connection_selector({"src": src_class, "connection": name, "dst": dst_class},
-                                   {"src": src_type, "dst": dst_type})
-
-    def get_indices(self):
         names = self.df[CONNECTION_CLASS].unique()
         if hasattr(names, "compute"):
             names = names.compute()
-        properties = self.get_indexed_properties()
         return {"commands": [{"CreateIndex": {
-            **self._index_selector(name), "property": prop, "kind": "ordered",
-        }} for name in names for prop in properties]}
+            **connection_selector({"src": src_class, "connection": name, "dst": dst_class},
+                                  {"src": src_type, "dst": dst_type}),
+            "property": property_name, "kind": "ordered",
+        }} for name in names
+            for property_name in self.get_indexed_properties()]}
 
     def getitem(self, idx):
         idx = self.df.index.start + idx
@@ -94,6 +90,8 @@ class ConnectionDataCSV(CSVParser):
         dst_value = self.df.loc[idx, self.header[2]]
         connection_class = self.df.loc[idx, CONNECTION_CLASS]
         q = []
+        self._endpoint(self.src_class)
+        self._endpoint(self.dst_class)
 
         try:
             ref_src = 1
@@ -102,7 +100,7 @@ class ConnectionDataCSV(CSVParser):
                 "unique": True,
                 "constraints": predicate(self.src_key, "==", src_value)
             }
-            q.append(self._find(self.src_class, cmd_params))
+            q.append(QueryBuilder.find_command(self.src_class, cmd_params))
 
             ref_dst = 2
             cmd_params = {
@@ -110,7 +108,7 @@ class ConnectionDataCSV(CSVParser):
                 "unique": True,
                 "constraints": predicate(self.dst_key, "==", dst_value)
             }
-            q.append(self._find(self.dst_class, cmd_params))
+            q.append(QueryBuilder.find_command(self.dst_class, cmd_params))
 
             ae = self._basic_command(idx,
                                      custom_fields={
@@ -127,23 +125,15 @@ class ConnectionDataCSV(CSVParser):
 
         return q, []
 
-    def _find(self, selector, params):
-        target, name = self._endpoint(selector)
-        if self._legacy and target != "entity":
-            # 0.20 media share their built-in class. Descriptor sets are named.
-            if target == "descriptor":
-                params["set"] = name
-            selector = ObjectType[target.upper()]
-        return QueryBuilder.find_command(selector, params)
-
-    def _endpoint(self, selector):
+    @staticmethod
+    def _endpoint(selector):
         target, class_name = QueryBuilder.split_type_selector(selector)
         if target is not None:
             if target == "connection":
                 raise ValueError(
                     "Connection endpoints must select object classes")
             return target, class_name
-        if selector.startswith("_") and not self._legacy:
+        if selector.startswith("_"):
             raise ValueError(
                 "Connection CSV headers require explicit typed classes, for example image:Assets@id")
         return "entity", selector

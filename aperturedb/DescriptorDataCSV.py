@@ -81,8 +81,6 @@ class DescriptorDataCSV(CSVParser.CSVParser):
         self.command = "AddDescriptor"
 
     def get_indices(self):
-        if self._legacy:
-            return {"entity": {"_Descriptor": self.get_indexed_properties()}}
         classes = self.df[HEADER_SET].unique()
         if hasattr(classes, "compute"):
             classes = classes.compute()
@@ -105,8 +103,8 @@ class DescriptorDataCSV(CSVParser.CSVParser):
 
         q = []
         blobs = []
-        custom_fields = {"set": desc_set} if self._legacy else {
-            "class": self._descriptor_class(desc_set)}
+        # for data in image_data:
+        custom_fields = {"class": self._descriptor_class(desc_set)}
         if self.has_label:
             custom_fields["label"] = self.df.loc[idx, HEADER_LABEL]
 

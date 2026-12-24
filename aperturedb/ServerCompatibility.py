@@ -1,7 +1,6 @@
-"""Build SDK commands for the connected server. Raw user queries are left intact."""
+"""Command helpers for the ApertureDB 1.0 typed-class API used by SDK wrappers."""
 from copy import deepcopy
 
-from aperturedb import _protocol_v1
 from aperturedb.CommonLibrary import execute_query
 
 
@@ -12,33 +11,22 @@ OBJECT_TYPES = {
 }
 
 
-def is_legacy(client):
-    """ApertureDB 0.20 uses protocol 1. Offline builders target ApertureDB 1.0."""
-    return getattr(client, "protocol_version", None) == _protocol_v1.VERSION
-
-
-def descriptor_selector(class_name, *, legacy=False):
-    return {"set" if legacy else "with_class": class_name}
+def descriptor_selector(class_name):
+    return {"with_class": class_name}
 
 
 VECTOR_KINDS = ("flat", "ivf", "hnsw", "acorn")
 
 
-def vector_index_commands(name, dimensions, metric, engines, metadata=None, *, legacy=False):
-    """Build a descriptor set or one vector index command per engine."""
-    if not isinstance(name, str) or not name or (not legacy and name.startswith("_")):
+def vector_index_commands(name, dimensions, metric, engines, metadata=None):
+    """Build one native vector index command per engine."""
+    if not isinstance(name, str) or not name or name.startswith("_"):
         raise ValueError(
             "A descriptor class must have a nonempty application name")
     if isinstance(dimensions, bool) or int(dimensions) != dimensions or dimensions <= 0:
         raise ValueError("Descriptor dimensions must be a positive integer")
     if not engines:
         raise ValueError("Select at least one descriptor index kind")
-    if legacy:
-        params = {"name": name, "dimensions": int(dimensions), "metric": metric,
-                  "engines": deepcopy(engines)}
-        if metadata is not None:
-            params["properties"] = deepcopy(metadata)
-        return [{"AddDescriptorSet": params}]
     commands = []
     for kind, settings in engines.items():
         if kind not in VECTOR_KINDS or not isinstance(settings, dict):
@@ -74,49 +62,21 @@ def preferred_vector_index(indexes, engine=None, metric=None, *, include_disable
     return disabled
 
 
-def descriptor_set_indexes(client, class_name=None):
-    """Expose each configured 0.20 engine with the set's shared metrics and properties."""
-    params = {"engines_format": "object", "results": {"all_properties": True}}
-    if class_name is not None:
-        params["with_name"] = class_name
-    _, response, _ = execute_query(
-        client, [{"FindDescriptorSet": params}], raise_on_error=True)
-    indexes = []
-    for row in response[0]["FindDescriptorSet"].get("entities") or []:
-        metadata = {key: value for key,
-                    value in row.items() if not key.startswith("_")}
-        for kind, settings in row["_engines"].items():
-            indexes.append({
-                "target": "descriptor", "class": row["_name"], "property": "_blob",
-                "kind": kind, "params": {"dimensions": row["_dimensions"],
-                                         "metric": row["_metrics"], **settings},
-                "metadata": metadata,
-            })
-    return indexes
-
-
 def vector_index(client, class_name, engine=None, metric=None):
-    """Read the matching engine and metric for a descriptor search."""
-    if is_legacy(client):
-        indexes = descriptor_set_indexes(client, class_name)
-    else:
-        _, response, _ = execute_query(client, [{"GetIndexes": {
-            "target": "descriptor", "class": class_name, "property": "_blob",
-        }}], raise_on_error=True)
-        indexes = response[0]["GetIndexes"].get("indexes") or []
-    index = preferred_vector_index(indexes, engine, metric)
+    """Read the matching native index with its metrics and metadata."""
+    _, response, _ = execute_query(client, [{"GetIndexes": {
+        "target": "descriptor", "class": class_name, "property": "_blob",
+    }}], raise_on_error=True)
+    result = response[0]["GetIndexes"]
+    index = preferred_vector_index(result.get("indexes") or [], engine, metric)
     if index is None:
         raise ValueError(
             "No matching vector index for descriptor class " + class_name)
     return index
 
 
-def connection_selector(class_name, target, *, legacy=False):
-    """Validate the connection selector required by the server's index commands."""
-    if legacy:
-        if target is not None or not isinstance(class_name, str) or not class_name:
-            raise ValueError("Server 0.20 requires a connection class name")
-        return {"class": class_name, "target": "connection"}
+def connection_selector(class_name, target):
+    """Validate an exact connection category for a typed metadata command."""
     if (not isinstance(class_name, dict) or set(class_name) != {"src", "connection", "dst"}
             or not isinstance(target, dict) or set(target) != {"src", "dst"}
             or not all(isinstance(value, str) and value for value in (*class_name.values(), *target.values()))):
@@ -131,8 +91,6 @@ def schema_for_display(schema):
     Public get_schema() continues to return the server's original response.
     Type-qualified labels keep identically named application classes distinct.
     """
-    if "entities" in schema or "connections" in schema:
-        return schema
     result = deepcopy(schema)
     entities = {}
     for entry in result.get("nodes") or []:

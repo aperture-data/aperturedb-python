@@ -14,7 +14,7 @@ from aperturedb.CommonLibrary import create_connector, execute_query
 from aperturedb.DescriptorEngines import descriptor_search
 from aperturedb.Utils import Utils
 from aperturedb.Constraints import Conjunction, predicate
-from aperturedb.ServerCompatibility import OBJECT_TYPES, descriptor_selector, is_legacy, schema_for_display
+from aperturedb.ServerCompatibility import OBJECT_TYPES, descriptor_selector, schema_for_display
 
 SAFE_PREFIX = "adb_"
 
@@ -51,7 +51,6 @@ class SPARQL:
             client = create_connector()
         self._client = client
         self._utils = Utils(client)
-        self._legacy = is_legacy(client)
         self._typed_categories = {}
         self._typed_names = {}
         namespace = rdflib.Namespace("http://aperturedb.io/")
@@ -109,7 +108,7 @@ class SPARQL:
         return " .\n".join([self._format_triple(triple) for triple in triples])
 
     def _make_safe_prefix(self, suffix):
-        if not self._legacy and ":" in suffix:
+        if ":" in suffix:
             target, name = suffix.split(":", 1)
             if target in OBJECT_TYPES.values() and target != "connection":
                 key = target, name.casefold()
@@ -139,8 +138,6 @@ class SPARQL:
         return {"with_class": t} if self._make_command_name(t) == "FindEntity" else {}
 
     def _type_candidates(self, name):
-        if self._legacy:
-            return {self._make_safe_prefix(name)}
         if name in self._typed_categories:
             return {name}
         if ":" in name and name.split(":", 1)[0] in OBJECT_TYPES.values():
@@ -440,13 +437,9 @@ class SPARQL:
                 if "k_neighbors" in params:
                     params.update(descriptor_search(self._client, name,
                                                     params.get("engine"),
-                                                    params.get("metric"),
-                                                    max_exact_scan=params.get(
-                                                        "max_exact_scan"),
-                                                    filtered_knn=params.get("filtered_knn")))
+                                                    params.get("metric")))
                 else:
-                    params.update(descriptor_selector(
-                        name, legacy=self._legacy))
+                    params.update(descriptor_selector(name))
         result, output, _ = execute_query(
             self._client, query, blobs, raise_on_error=True)
         solutions = set()  # process_bindings uses this to avoid yielding duplicate solutions
@@ -536,7 +529,7 @@ class SPARQL:
                 for node, prop, value in triples:
                     if node == options and prop == self.namespaces["knn"] + "set":
                         descriptor_classes[subject] = self._make_safe_prefix(
-                            "_Descriptor" if self._legacy else "descriptor:" + str(value.toPython()))
+                            "descriptor:" + str(value.toPython()))
         for s, p, o in triples:
             s_type = self._deduce_type(s)
             if s_type:

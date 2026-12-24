@@ -389,10 +389,8 @@ def test_blob_counts_follow_url_and_descriptor_modes():
     query = [{name: {"url": "https://example.org/file"}}
              for name in ("AddImage", "AddVideo", "AddBlob")]
     query += [{"FindDescriptor": {}}, {"AddDescriptor": {}},
-              {"FindDescriptor": {"k_neighbors": 2, "n_descriptors": 3}},
-              {"FindDescriptorBatch": {"k_neighbors": 2}},
-              {"ClassifyDescriptor": {"set": "Embeddings"}}]
-    blobs = [b"stored", b"vectors", b"batch", b"classify"]
+              {"FindDescriptor": {"k_neighbors": 2, "n_descriptors": 3}}]
+    blobs = [b"stored", b"vectors"]
     rows = Inputs([(query, blobs)])
     db = client(([{name: {"status": 0}} for cmd in query for name in cmd], []))
     loader = ParallelQuery(db)

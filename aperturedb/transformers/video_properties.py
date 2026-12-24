@@ -18,7 +18,7 @@ class VideoProperties(Transformer):
 
         try:
             utils = self.get_utils()
-            selector = self._media_index_class("Video", utils.client)
+            selector = self._media_index_class("Video")
             if selector is None:
                 logger.warning(
                     "No video class found; adb_data_source is not indexed")

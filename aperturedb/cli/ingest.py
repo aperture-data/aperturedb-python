@@ -1,5 +1,4 @@
 from enum import Enum
-from functools import partial
 import logging
 from typing import List, Optional
 import typer
@@ -49,6 +48,16 @@ def _debug_samples(data, sample_count, module_name):
                 f.write(blob)
 
 
+def _apply_pipeline(data, transformers: List[str], **kwargs):
+    pipeline = _create_pipeline(transformers)
+    console.log("Applying Pipeline: \r\n" +
+                "\r\n=>".join([f"{stage.__name__}[{kwargs}]" for stage in pipeline]))
+    for transformer in pipeline:
+        data = transformer(data, **kwargs)
+        data.sample_count = data.data.sample_count
+    return data
+
+
 def _create_pipeline(transformers: List[str]):
     from aperturedb.transformers.common_properties import CommonProperties
     from aperturedb.transformers.image_properties import ImageProperties
@@ -81,28 +90,20 @@ def _create_pipeline(transformers: List[str]):
     return pipeline
 
 
-def _process_data(data, sample_count, module_name, batchsize, num_workers, stats, debug,
-                  transformers=None, source=None):
-    stages = [partial(stage, adb_data_source=source)
-              for stage in _create_pipeline(transformers)] if transformers else []
+def _process_data(data, sample_count, module_name, batchsize, num_workers, stats, debug):
     if debug:
-        for stage in stages:
-            data = stage(data)
         _debug_samples(data, sample_count, module_name)
-        return data
+    else:
+        from aperturedb.ParallelLoader import ParallelLoader
+        from aperturedb.CommonLibrary import create_connector
 
-    from aperturedb.ParallelLoader import ParallelLoader
-    from aperturedb.CommonLibrary import create_connector
-
-    client = create_connector()
-    try:
-        # Let the loader select the server API before a transformer samples a row.
+        client = create_connector()
         loader = ParallelLoader(client)
-        loader.ingest(data, stats=stats, batchsize=batchsize,
-                      numthreads=num_workers, transformers=stages)
-        return getattr(loader, "generator", data)
-    finally:
-        client.close()
+        loader.ingest(
+            data,
+            stats=stats,
+            batchsize=batchsize,
+            numthreads=num_workers)
 
 
 @app.command()
@@ -142,10 +143,15 @@ def from_generator(filepath: Annotated[str, typer.Argument(
     data.sample_count = len(data) if sample_count == -1 else sample_count
     console.log(f"Data generator loaded in {time.time() - start} seconds")
 
-    data = _process_data(
+    if transformer or user_transformer:
+        transformer = transformer or []
+        user_transformer = user_transformer or []
+        all_transformers = transformer + user_transformer
+        data = _apply_pipeline(data, all_transformers,
+                               adb_data_source=f"{module_name}.{mclass.__name__}")
+
+    _process_data(
         data,
-        transformers=(transformer or []) + (user_transformer or []),
-        source=f"{module_name}.{mclass.__name__}",
         sample_count=sample_count,
         module_name=module_name,
         batchsize=batchsize,
@@ -215,10 +221,15 @@ def from_csv(filepath: Annotated[str, typer.Argument(
                                      blobs_relative_to_csv=blobs_relative_to_csv,
                                      class_name=class_name)
     data.sample_count = len(data) if sample_count == -1 else sample_count
+    if transformer or user_transformer:
+        transformer = transformer or []
+        user_transformer = user_transformer or []
+        all_transformers = transformer + user_transformer
+        data = _apply_pipeline(data, all_transformers,
+                               adb_data_source=f"{ingest_type}.{os.path.basename(filepath)}")
+
     _process_data(
         data,
-        transformers=(transformer or []) + (user_transformer or []),
-        source=f"{ingest_type}.{os.path.basename(filepath)}",
         sample_count=sample_count,
         module_name=os.path.basename(filepath),
         batchsize=batchsize,

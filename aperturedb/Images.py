@@ -16,7 +16,7 @@ from aperturedb.Constraints import Constraints, predicate
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.QueryError import QueryError
 from aperturedb.DescriptorEngines import descriptor_search
-from aperturedb.ServerCompatibility import descriptor_selector, is_legacy, OBJECT_TYPES
+from aperturedb.ServerCompatibility import descriptor_selector, OBJECT_TYPES
 from aperturedb.Query import QueryBuilder, ObjectType, class_entity
 from ipywidgets import widgets
 from IPython.display import display, HTML
@@ -672,7 +672,7 @@ class Images(Entities):
                 "blobs": False,
             }
             find_descriptor_params = {
-                **descriptor_selector(set_name, legacy=is_legacy(self.client)),
+                **descriptor_selector(set_name),
                 "is_connected_to": {
                     "ref": 1,
                 },

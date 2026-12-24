@@ -13,8 +13,6 @@ class CelebADataKaggle(KaggleData):
     [CelebA on kaggle](https://www.kaggle.com/datasets/jessicali9530/celeba-dataset)**
     """
 
-    _legacy = False
-
     def __init__(self) -> None:
         self.records_count = -1
         super().__init__(dataset_ref="jessicali9530/celeba-dataset",
@@ -78,7 +76,6 @@ class CelebADataKaggle(KaggleData):
             p["image_id"])
         with open(image_file_name, "rb") as image:
             blob = image.read()
-        if not self._legacy:
-            q[0]["AddImage"]["class"] = "CelebAImage"
-            q[1]["AddBoundingBox"]["class"] = "CelebAFace"
+        q[0]["AddImage"]["class"] = "CelebAImage"
+        q[1]["AddBoundingBox"]["class"] = "CelebAFace"
         return q, [blob]

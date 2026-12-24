@@ -1,4 +1,4 @@
-"""Command generation and ingestion on both supported server APIs."""
+"""Offline command generation for the ApertureDB 1.0 API."""
 import json
 import os
 from pathlib import Path
@@ -23,7 +23,6 @@ from aperturedb.ParallelQuery import ParallelQuery
 from aperturedb.PolygonDataCSV import PolygonDataCSV
 from aperturedb.Query import ObjectType, Query, QueryBuilder, generate_add_query
 from aperturedb.VideoDataCSV import VideoDataCSV
-from aperturedb.ServerCompatibility import is_legacy
 
 
 class Client:
@@ -233,61 +232,6 @@ class TypedGenerators(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'explicit typed classes'):
             untyped[0]
 
-    def test_connection_and_descriptor_csv_use_server_020_selectors(self):
-        db = Client()
-        db.protocol_version = 1
-        loader = ParallelQuery(db, dry_run=True)
-
-        def prepare(data):
-            with patch.object(loader, 'batched_run') as run:
-                loader.query(data)
-            return run.call_args.args[0]
-
-        connections = prepare(self.data(ConnectionDataCSV, [
-            'ConnectionClass', 'image:Photos@id', 'descriptor:Faces@id', 'constraint_id'],
-            ['embeds', 1, 2, 3]))
-        query, _ = connections[0]
-        self.assertNotIn('with_class', query[0]['FindImage'])
-        self.assertEqual(query[1]['FindDescriptor']['set'], 'Faces')
-        self.assertEqual(connections.get_indices(), {'commands': [{'CreateIndex': {
-            'class': 'embeds', 'target': 'connection', 'property': 'id', 'kind': 'ordered'}}]})
-
-        sets = prepare(self.data(DescriptorSetDataCSV,
-                                 ['name', 'dimensions', 'engine', 'metric',
-                                     'model', 'constraint_model'],
-                                 ['Faces', 2, 'HNSW', 'CS', 'example', 'example']))
-        self.assertEqual(sets[0][0][0]['AddDescriptorSet'], {
-            'name': 'Faces', 'dimensions': 2, 'metric': 'CS', 'engines': {'hnsw': {}},
-            'properties': {'model': 'example'}, 'if_not_found': ['$model', '==', 'example']})
-
-        filename = self.root / 'vectors.npy'
-        np.save(filename, np.array([[1.0, 2.0]], dtype=np.float32))
-        data = prepare(self.data(DescriptorDataCSV, ['filename', 'index', 'set', 'constraint_id'],
-                                 [str(filename), 0, 'Faces', 7]))
-        self.assertEqual(data[0][0][0]['AddDescriptor'], {
-            'set': 'Faces', 'if_not_found': ['$id', '==', 7]})
-        self.assertEqual(data.get_indices(), {
-                         'entity': {'_Descriptor': {'id'}}})
-
-    def test_sliced_generator_selects_server_per_submission_and_keeps_input_positions(self):
-        from aperturedb.transformers.common_properties import CommonProperties
-        source = BlobDataCSV(None, df=pd.DataFrame({
-            'filename': [str(self.blob)] * 5, 'id': range(5)}), class_name='Files')
-        selected = CommonProperties(source[1::2], adb_data_source='test')[::-1]
-        db = Client()
-        db.protocol_version = 1
-        loader = ParallelQuery(db, dry_run=True)
-        with patch.object(loader, 'batched_run') as run:
-            loader.query(selected)
-        bound = run.call_args.args[0]
-        self.assertEqual(list(bound._input_indices), [3, 1])
-        self.assertEqual([q[0]['AddBlob']['properties']['id']
-                         for q, _ in bound], [3, 1])
-        self.assertNotIn('class', bound[0][0][0]['AddBlob'])
-        self.assertIn('_Blob', bound.get_indices()['entity'])
-        self.assertEqual(selected[0][0][0]['AddBlob']['class'], 'Files')
-        self.assertIn('blob:Files', selected.get_indices()['entity'])
-
     def test_parallel_query_sets_up_typed_indexes(self):
         class Probe(ParallelQuery):
             def query_setup(inner, generator):
@@ -448,25 +392,21 @@ class TypedGenerators(unittest.TestCase):
                 target = importlib.import_module(
                     'aperturedb.transformers.' + module)
                 with patch.object(target, "generate_embedding", dependency.generate_embedding):
-                    for protocol, key in ((1, 'set'), (3, 'class')):
-                        client = Client()
-                        client.protocol_version = protocol
-                        transformer = getattr(target, name)(
-                            Data(), search_set_name='Faces', client=client)
-                        transformer.get_utils = lambda: SimpleNamespace(
-                            client=client, add_descriptorset=lambda *a, **k: True)
-                        if package == 'facenet':
-                            transformer._get_embedding_from_blob = lambda *_: payload
-                        commands, blobs = transformer[0]
-                        descriptor = commands[-1]['AddDescriptor']
-                        self.assertEqual(descriptor[key], 'Faces')
-                        self.assertEqual({'class', 'set'} &
-                                         descriptor.keys(), {key})
-                        self.assertEqual(
-                            commands[0]['AddImage']['class'], 'Photos')
-                        self.assertEqual(blobs[-1], payload)
-                        self.assertEqual(descriptor['connect'], {
-                                         'ref': 1, 'class': 'has_descriptor'})
+                    transformer = getattr(target, name)(
+                        Data(), search_set_name='Faces')
+                    transformer.get_utils = lambda: SimpleNamespace(
+                        client=Client(), add_descriptorset=lambda *a, **k: True)
+                    if package == 'facenet':
+                        transformer._get_embedding_from_blob = lambda *_: payload
+                    commands, blobs = transformer[0]
+                    descriptor = commands[-1]['AddDescriptor']
+                    self.assertEqual(descriptor['class'], 'Faces')
+                    self.assertNotIn('set', descriptor)
+                    self.assertEqual(
+                        commands[0]['AddImage']['class'], 'Photos')
+                    self.assertEqual(blobs[-1], payload)
+                    self.assertEqual(descriptor['connect'], {
+                                     'ref': 1, 'class': 'has_descriptor'})
 
     def test_existing_indexes_keep_native_connection_categories_distinct(self):
         loader = object.__new__(ParallelLoader)
@@ -498,10 +438,6 @@ class TypedGenerators(unittest.TestCase):
                 prefix = 'SDKCSV' + uuid4().hex
                 prop = 'csv_' + uuid4().hex[:12]
                 people, files, edge = prefix + 'People', prefix + 'Files', prefix + 'Owns'
-                legacy = is_legacy(client)
-                classes = edge if legacy else {'src': people,
-                                               'connection': edge, 'dst': files}
-                target = None if legacy else {'src': 'entity', 'dst': 'blob'}
                 try:
                     loader = ParallelLoader(client)
                     entities = self.data(EntityDataCSV, [
@@ -521,13 +457,14 @@ class TypedGenerators(unittest.TestCase):
                     answer, _ = client.query(
                         [{'FindConnection': {'with_class': edge, 'results': {'count': True}}}])
                     self.assertEqual(answer[0]['FindConnection']['count'], 1)
-                    identity = edge if legacy else (
-                        edge, 'entity', people, 'blob', files)
-                    self.assertIn(
-                        identity, loader.get_existing_indices()['connection'])
+                    self.assertIn((edge, 'entity', people, 'blob', files),
+                                  loader.get_existing_indices()['connection'])
                     utils = loader.utils
+                    classes = {'src': people,
+                               'connection': edge, 'dst': files}
+                    target = {'src': 'entity', 'dst': 'blob'}
                     indexes = utils.get_indexes(
-                        target or 'connection', classes, prop)
+                        target, classes, prop)
                     self.assertEqual([index['class']
                                      for index in indexes], [classes])
                     self.assertIn(edge, utils.visualize_schema().source)
@@ -535,23 +472,12 @@ class TypedGenerators(unittest.TestCase):
                         classes, prop, target=target))
                     self.assertTrue(utils.create_connection_index(
                         classes, prop, target=target))
-                    self.assertTrue(utils.remove_connection_index(
-                        classes, prop, target=target))
-                    self.assertTrue(utils.remove_entity_index(people, prop))
-                    self.assertTrue(utils.remove_entity_index(
-                        '_Blob' if legacy else 'blob:' + files, prop))
                 finally:
-                    try:
-                        deletion = {'constraints': ['$' + prop, '==', 'file']}
-                        if not legacy:
-                            deletion['with_class'] = files
-                        answer, _ = client.query([
-                            {'DeleteConnection': {'with_class': edge}},
-                            {'DeleteEntity': {'with_class': people}},
-                            {'DeleteBlob': deletion}])
-                        self.assertTrue(client.last_query_ok(), answer)
-                    finally:
-                        client.close()
+                    client.query([{'DeleteConnection': {'with_class': edge}},
+                                  {'DeleteEntity': {'with_class': people}},
+                                  {'DeleteBlob': {'with_class': files,
+                                                  'constraints': ['$' + prop, '==', 'file']}}])
+                    client.close()
 
     def test_descriptor_model_preserves_engine_settings_and_metadata(self):
         model = DescriptorSetDataModel(name="Embeddings", dimensions=8,

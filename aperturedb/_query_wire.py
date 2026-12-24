@@ -136,10 +136,6 @@ class BufferedInput:
             self.position = 0
         return bool(self.buffer)
 
-    def peek(self):
-        """Inspect the first available byte without consuming the frame."""
-        return self.buffer[self.position] if self._fill() else None
-
     def byte(self, optional=False):
         if not self._fill():
             if optional:

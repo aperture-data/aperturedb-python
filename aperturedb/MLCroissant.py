@@ -116,7 +116,7 @@ def try_parse(value: str) -> Any:
     return parsed
 
 
-def dict_to_query(row_dict, name: str, flatten_json: bool, *, legacy=False) -> Any:
+def dict_to_query(row_dict, name: str, flatten_json: bool) -> Any:
     literals = {}
     subitems = {}
     known_image_blobs = {}
@@ -197,7 +197,7 @@ def dict_to_query(row_dict, name: str, flatten_json: bool, *, legacy=False) -> A
     for key in subitems:
         for item in subitems[key]:
             subitem_query, blobs = dict_to_query(
-                item, f"{name}.{key}", flatten_json, legacy=legacy)
+                item, f"{name}.{key}", flatten_json)
             subitem_query[0][list(subitem_query[0].keys())[-1]]["connect"] = {
                 "ref": 1,
                 "class": key,
@@ -209,7 +209,7 @@ def dict_to_query(row_dict, name: str, flatten_json: bool, *, legacy=False) -> A
     blobs = []
     for blob in known_image_blobs:
         image_query = QueryBuilder.add_command(ObjectType.IMAGE, {
-            **({} if legacy else {"class": name + ".image"}),
+            "class": name + ".image",
             "properties": {CLASS_PROPERTY_NAME: literals[CLASS_PROPERTY_NAME] + "." + "image"},
             "connect": {
                 "ref": 1,
@@ -222,7 +222,7 @@ def dict_to_query(row_dict, name: str, flatten_json: bool, *, legacy=False) -> A
 
     for blob in unknown_blobs:
         blob_query = QueryBuilder.add_command(ObjectType.BLOB, {
-            **({} if legacy else {"class": name + ".blob"}),
+            "class": name + ".blob",
             "properties": {CLASS_PROPERTY_NAME: literals[CLASS_PROPERTY_NAME] + "." + "blob"},
             "connect": {
                 "ref": 1,
@@ -237,8 +237,6 @@ def dict_to_query(row_dict, name: str, flatten_json: bool, *, legacy=False) -> A
 
 
 class MLCroissantRecordSet(Subscriptable):
-    _legacy = False
-
     def __init__(
             self,
             record_set: mlc.Records,
@@ -272,7 +270,7 @@ class MLCroissantRecordSet(Subscriptable):
             })
 
         q, blobs = dict_to_query(
-            row_dict, self.name, self.flatten_json, legacy=self._legacy)
+            row_dict, self.name, self.flatten_json)
         indexes_to_create = []
         for command in q:
             cmd = list(command.keys())[-1]

@@ -30,11 +30,10 @@ import requests
 
 from typing import Optional
 
-from aperturedb import _protocol_v1
 from aperturedb.Connector import Connector
 from aperturedb.Configuration import Configuration
 from aperturedb._query_wire import (
-    BufferedInput, ProtocolError, PROTOCOL_VERSION, http_metadata, MAX_BLOBS,
+    BufferedInput, PROTOCOL_VERSION, http_metadata, MAX_BLOBS,
     CHUNK_SIZE, multipart_response)
 
 
@@ -105,7 +104,7 @@ class ConnectorRest(Connector):
 
         return BufferedInput(receive)
 
-    def _post(self, query_str, blobs, *, discover=False):
+    def _post(self, query_str, blobs):
         array = query_str.encode("utf-8")
         if (not 2 <= len(array) <= 0xffffffff or len(blobs) > MAX_BLOBS or
                 len(array) + sum(map(len, blobs)) > self._message_limit()):
@@ -115,14 +114,14 @@ class ConnectorRest(Connector):
                    "ApertureDB-Array-Size": str(len(array)),
                    "ApertureDB-Blob-Count": str(len(blobs))}
         session = self.shared_data.session
-        if not discover and session is not None:
+        if session is not None:
             headers['Authorization'] = "Bearer " + session.session_token
         files = [('query', (None, array, 'application/json'))]
         files.extend(('blobs', ('blobs', blob, 'application/octet-stream'))
                      for blob in blobs)
         return self.http_session.post(
             self.url, headers=headers, files=files, stream=True,
-            allow_redirects=False, timeout=10 if discover else None,
+            allow_redirects=False,
             verify=(self.config.ca_cert or True) if self.use_ssl and self.config.verify_hostname else False)
 
     def _read_http_response(self, response, release):
@@ -135,8 +134,6 @@ class ConnectorRest(Connector):
             else:
                 release(success)
 
-        if self._protocol_version == _protocol_v1.VERSION:
-            return _protocol_v1.http_response(response, self._message_limit(), finished)
         metadata = http_metadata(response)
         return multipart_response(self._http_input(response), response.headers.get('Content-Type', ''),
                                   self._message_limit(), finished, *metadata)
@@ -150,19 +147,7 @@ class ConnectorRest(Connector):
             raise
 
     def _connect(self):
+        # requests establishes the connection on the first HTTP request.
         if self.http_session is None:
             self.http_session = requests.Session()
-        # An empty command array cannot authenticate or mutate the database.
-        # Only a complete database response identifies the endpoint.
-        response = self._post("[]", [], discover=True)
-        try:
-            self._protocol_version = (PROTOCOL_VERSION if any(
-                key.lower().startswith("aperturedb-") for key in response.headers)
-                else _protocol_v1.VERSION)
-            with self._read_http_response(response, lambda _: None) as stream:
-                if next(stream.blobs, None) is not None:
-                    raise ProtocolError(
-                        "Protocol discovery returned unexpected blobs")
-            self.connected = True
-        finally:
-            response.close()
+        self.connected = True

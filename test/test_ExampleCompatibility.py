@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 
 from aperturedb.QueryError import QueryError
-from aperturedb.Subscriptable import Subscriptable
 from aperturedb.types import QueryResults
 
 OK = {"version": 3, "status": 200, "outcome": "applied"}
@@ -29,7 +28,7 @@ def definitions(name, wanted, namespace):
 
 def generator(name, class_name):
     namespace = dict(List=List, Tuple=Tuple,
-                     PyTorchData=Subscriptable, TensorFlowData=Subscriptable, KaggleData=Subscriptable,
+                     PyTorchData=object, TensorFlowData=object, KaggleData=object,
                      pd=SimpleNamespace(DataFrame=object),
                      image_to_bytes=lambda _: b'image', np_arr_img_to_bytes=lambda _: b'image',
                      polygonFromMask=lambda _: [[0, 0, 3, 0, 3, 4, 0, 4]])
@@ -50,13 +49,6 @@ class ExampleCompatibilityTests(unittest.TestCase):
                 seen.add(name)
                 self.assertEqual(parameters['class'], expected[name])
         self.assertEqual(seen, set(expected))
-        legacy = data._for_client(SimpleNamespace(protocol_version=1))
-        commands, blobs = legacy.generate_query(0)
-        self.assertEqual(blobs, [b'image'])
-        for command in commands:
-            name, parameters = next(iter(command.items()))
-            if name in expected:
-                self.assertNotIn('class', parameters)
 
     def test_coco_image_box_polygon_classes(self):
         data = generator('CocoDataPyTorch.py', 'CocoDataPyTorch')

@@ -16,7 +16,7 @@ authors = [
 dependencies = [
     #Folllowing is needed parallel loaders, and basic things for
     # making the notebooks.
-    'requests', 'boto3', 'packaging>=21', 'protobuf>=4.22',
+    'requests', 'boto3', 'packaging>=21',
     # https://github.com/Kaggle/kaggle-api/issues/611
     'numpy<2; python_version<"3.9.0"', 'numpy', 'distributed',
     'matplotlib', 'pandas', 'kaggle!=1.6.15', 'google-cloud-storage',

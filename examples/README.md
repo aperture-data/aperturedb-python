@@ -67,12 +67,12 @@ The following files are under *loading_with_models*
 
 ## Connecting the examples
 
-SDK 1.0.2 connects to ApertureDB 0.20.0 and 1.0.0 using native TCP with TLS by
+SDK 1.0.3 requires ApertureDB 1.0.0 or later and uses native TCP with TLS by
 default. For HTTPS, use `ConnectorRest` or set `use_rest=True` in a connection
 profile and select the HTTP gateway port.
 
-Write custom raw query generators for the target server. Examples with
-application classes on media commands require ApertureDB 1.0.0.
+The generators in this folder emit ApertureDB 1.0 commands with application
+classes. Custom raw query generators must do the same.
 
 The Python REST example uses the normal SDK connection profile and HTTP(S)
 port. To upload and retrieve a local image, run:

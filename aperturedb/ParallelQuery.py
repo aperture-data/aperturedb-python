@@ -13,7 +13,7 @@ from aperturedb.DaskManager import DaskManager
 from aperturedb.Connector import Connector
 from aperturedb.types import Commands, Blobs
 from aperturedb.QueryError import QueryError, QueryInput
-from aperturedb.Subscriptable import Wrapper, _for_client
+from aperturedb.Subscriptable import Wrapper
 from aperturedb.CommonLibrary import QueryBatch, execute_query, invoke_callback
 
 logger = logging.getLogger(__name__)
@@ -279,7 +279,6 @@ class ParallelQuery(Parallelizer.Parallelizer):
             self._reset(batchsize=batchsize, numthreads=numthreads)
             self.daskManager = DaskManager(num_workers=numthreads)
 
-        generator = _for_client(generator, self.client)
         if not self.dry_run and hasattr(self, "query_setup"):
             self.query_setup(generator)
 
