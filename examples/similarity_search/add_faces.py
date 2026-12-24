@@ -15,19 +15,19 @@ def main(params):
     utils = Utils(client)
     utils.remove_descriptorset(search_set_name)
 
-    dataset = CelebADataKaggle(client=client)
+    dataset = CelebADataKaggle()
 
     # Here's a pipeline that adds extra properties to the celebA dataset
     dataset = CommonProperties(
-        dataset,
+        dataset, client=client,
         adb_data_source="kaggle-celebA",
         adb_main_object="Face")
 
     # some useful properties for the images
-    dataset = ImageProperties(dataset)
+    dataset = ImageProperties(dataset, client=client)
 
     # Add the embeddings generated through facenet.
-    dataset = FacenetPyTorchEmbeddings(dataset)
+    dataset = FacenetPyTorchEmbeddings(dataset, client=client)
 
     # Limit the number of images to ingest
     dataset = dataset[:params.images_count]

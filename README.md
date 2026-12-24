@@ -9,20 +9,30 @@ The **ApertureDB Python SDK** provides a seamless interface for interacting with
 
 This SDK includes comprehensive utilities to efficiently ingest and retrieve data, manage graph-based metadata, perform similarity searches on embeddings, and seamlessly integrate with the broader ML/AI ecosystem.
 
-## SDK 1.0.2 server compatibility
+## Connecting and querying
 
-SDK 1.0.2 supports server **0.20.0 and 1.0.0** over TCP/TLS and HTTP. The connector selects
-the transport and helper commands automatically. Existing
-`query()` calls retain their buffered return shape; `query_stream()` provides
-JSON metadata followed by lazy blobs/chunks on server 1.0. Queries are never
-replayed automatically after uncertain transport failures.
+Install `aperturedb==1.0.2.*` for applications that connect to ApertureDB
+0.20.0 and 1.0.0. The connector selects the protocol before signing in.
+The default `Connector` uses native TCP with TLS. For HTTPS use `ConnectorRest`
+or a profile with `use_rest=True`. Connect to the public proxy in either case.
 
-Server 1.0 custom queries require explicit application classes and native vector
-indexes. `AddConnection` takes a string connection name and source and destination
-references. Connection filters and index selectors group class names under
-`class` and endpoint types under `target`. Use `limit` and `offset` for paging. SDK helpers and loaders
-handle both supported APIs; custom query generators must use the selected
-server's command language. See the [server 1.0 migration and streaming guide](docs/SDK1Migration.md).
+`results, blobs = client.query(commands, blobs)` returns the command array and
+output files. Read `results.header` for the query status, outcome and any error
+code. With `query_stream()`, use `result.header` and `result.json` before
+consuming `result.blobs`. If a write returns `write_unconfirmed` or the
+connection drops, check what was saved before retrying.
+
+[Query error handling](docs/SDK1Migration.md#locate-a-failed-command) explains
+how to interpret an error code, locate a failed command by zero-based
+index, and opt in to retrying independent inputs after a confirmed rejection.
+
+SDK helpers and loaders select command forms for the connected server.
+Write raw commands and custom query generators for the server you use.
+On 0.20.0, use descriptor sets. On 1.0.0, supply class names on inserts and use
+native vector indexes. `AddConnection` takes a connection name and source and
+destination references. Grouped connection selectors put class names under
+`class` and endpoint types under `target`.
+[Connection, query and streaming examples](docs/SDK1Migration.md)
 
 ## 🚀 Integrations & Capabilities
 
@@ -39,27 +49,29 @@ The SDK is designed for modern ML workflows and offers seamless integrations wit
 To install the SDK in a standard virtual environment with all core integrations (such as PyTorch and TensorFlow support):
 
 ```bash
-pip install "aperturedb[complete]"
+pip install "aperturedb[complete]==1.0.2.*"
 ```
 
 To install just the base client without optional deep learning extras:
 
 ```bash
-pip install aperturedb
+pip install "aperturedb==1.0.2.*"
 ```
 
+For a release, change only the root `VERSION` file. The SDK and workflows
+wheels, Git tag, and docs use its three-part version. Infra adds a fourth
+number on PyPI when the package contents change under an existing version.
+
 CI builds can install the promoted wheel from Docker Hub with ORAS. SDK main
-publishes the versioned artifact first (for example, `1.0.3`). That tag is
+publishes the versioned artifact first (for example, `1.0.2`). That tag is
 available as soon as the SDK release completes. Infra assigns `latest` to the
 wheel and publishes it to PyPI when the component reaches main.
 
-After the first wheel promotion, Dockerfiles that used
-`FROM aperturedata/aperturedb-python:latest` need a Python base image. Pull the
-wheel with ORAS and install it into that environment.
+Use a Python base image and install the versioned wheel with ORAS and pip.
 
 ```bash
 wheel_dir=$(mktemp -d)
-oras pull registry-1.docker.io/aperturedata/aperturedb-python:latest -o "$wheel_dir"
+oras pull registry-1.docker.io/aperturedata/aperturedb-python:1.0.2 -o "$wheel_dir"
 python -m pip install "$wheel_dir"/aperturedb-*-py3-none-any.whl
 ```
 
@@ -70,17 +82,14 @@ If the server rejects a session before running a query, the SDK renews it and
 retries that query once. If credentials are rejected, the query raises an
 exception.
 
-With ApertureDB 1.0, a password or assigned personal token (`adbp_`) is exchanged for a
-signed token. Set `token_lifetime` (seconds) on the connector or `Configuration` to choose how
+On 0.20.0, the SDK renews a session with its refresh token.
+On 1.0.0, the SDK exchanges a password or assigned personal token (`adbp_`) for a signed
+token. Set `token_lifetime` (seconds) on the connector or `Configuration` to choose how
 long each token stays valid; without it, tokens never expire. The SDK
 signs in again shortly before the token expires, and when the server reports
-`token_expired`. A configured signed token (`adbs_`) is sent with every query as is;
-when it expires, queries raise `UnauthenticatedException` and you need a new
-token. ApertureDB 0.20 rejects `token_lifetime`.
-
-With ApertureDB 0.20, the SDK renews sessions with their refresh token. When
-the refresh token is no longer accepted, it signs in again using the password
-or personal token configured on the connector.
+`token_expired`. A configured signed token (`adbs_`) is sent with every query as is.
+When it expires, queries raise `QueryError` with code `token_expired`. Create
+a new signed token to continue.
 
 Use a separate `Connector` for each thread, created with `db.clone()`. Clones
 share a session, so concurrent requests reuse the same login and coordinate
@@ -91,16 +100,16 @@ On servers that apply security changes immediately, existing connectors observe
 updated permissions on subsequent queries. Removing a user's access or revoking
 their configured credentials can cause those queries to fail. Queries sent to
 replicas may briefly observe earlier permissions while replication catches up.
-Permission errors are returned to the caller. Explicit `Authenticate` and
-`RefreshToken` queries also return their errors without automatic session recovery.
+Permission errors are returned to the caller. Explicit `Authenticate` queries
+also return their errors without automatic session recovery.
 
 ## 📚 Documentation & Examples
 
 *   [Getting Started Guide](https://docs.aperturedata.io/Setup/QuickStart)
-*   [Python SDK Reference](https://docs.aperturedata.io/category/aperturedb-python-sdk)
-*   [Simple Examples and Concepts](https://docs.aperturedata.io/category/start-with-basics)
-*   [Advanced ML Usage Examples](https://docs.aperturedata.io/category/build-ml-examples)
-*   [Sample Applications](https://docs.aperturedata.io/category/build-applications)
+*   [Python SDK Reference](https://docs.aperturedata.io/python_sdk)
+*   [Simple Examples and Concepts](https://docs.aperturedata.io/guides/basics)
+*   [Advanced ML Usage Examples](https://docs.aperturedata.io/guides/advanced)
+*   [Sample Applications](https://docs.aperturedata.io/guides/applications)
 
 ## 🛠 Development Setup
 
@@ -114,7 +123,10 @@ pip install -e '.[dev]'
 
 ## 🧪 Running Tests
 
-The tests are located inside the `test/` directory. They run against an ApertureDB stack (`aperturedb`, `lenz`, `http-proxy` and `webui`) started from the published Docker Compose artifact `aperturedata/aperturedb-compose-single-node`. `ADB_COMPOSE` selects the artifact; the default is `dev`, the newest athena main release, which infra stages in its develop environment.
+The tests in `test/` run against an ApertureDB stack (`occipital`, `lenz`,
+`proxy` and `webui`). Set `ADB_COMPOSE` to select a published single-node Docker
+Compose package. The default is
+`oci://aperturedata/aperturedb-compose-single-node:dev`.
 
 If you'd like to bring up the environment manually, ensure your working directory is `test/` and run:
 
@@ -122,7 +134,7 @@ If you'd like to bring up the environment manually, ensure your working director
 ./stack.sh up local
 ```
 
-It publishes the native protocol on `localhost:55555` and HTTPS on `localhost:443`; set `ADB_TCP_PORT` and `HTTPS_PORT` to use other ports. `./stack.sh down local` stops it and deletes its files.
+The proxy publishes native TLS on `localhost:55555` and HTTPS on `localhost:443`. Set `TLS_PORT` and `HTTPS_PORT` to use other ports. `./stack.sh down local` stops it and deletes its files.
 
 ### Development Environment Adjustments
 
@@ -130,15 +142,15 @@ To connect to the local test environment natively from your host, edit `test/dbi
 ```python
 DB_TCP_HOST = 'localhost'
 DB_REST_HOST = 'localhost'
-DB_TCP_PORT  = 55555  # ADB_TCP_PORT
+DB_TCP_PORT  = 55555  # TLS_PORT
 DB_REST_PORT = 443    # HTTPS_PORT
 CA_CERT      = 'aperturedb/local/ca/ca.crt'
 ```
 
 ### Executing Tests
 
-Run the release integration suite from the repository root with a test image
-built from the current checkout.
+Run the release integration suite from the repository root with ORAS 1.3
+installed and a test image built from the current checkout.
 
 ```bash
 RUNNER_NAME=sdk_local ./test/run_compatibility_container.sh

@@ -15,7 +15,7 @@ mkdir coco && cd coco && wget http://images.cocodataset.org/zips/val2017.zip && 
 The following files are under *loaders_101*
 | File | Description | instructions |
 | -----| ------------| -----|
-| loaders.ipynb | A notebook with some sample code for aperturedb | Also available to read at [Aperturedb documentation](https://docs.aperturedata.io/HowToGuides/Advanced/loaders)|
+| loaders.ipynb | A notebook with some sample code for aperturedb | Also available to read at [Aperturedb documentation](https://docs.aperturedata.io/guides/advanced/loaders)|
 | data_loader_hierarchy.py | A script explaining the data loader hierarchy and tying them together | ``python data_loader_hierarchy.py``|
 
 ## Example 2: Image classification using a pretrained model
@@ -27,7 +27,7 @@ The following files are under *image_classification*
 | imagenet_classes.txt | The class labels for the outputs from alexnet | used by pytorch_classification.py |
 | prepare_aperturedb.py | Helper to download images from coco dataset, and load them into aperturedb | ``python prepare_aperturedb.py -images_count 100`` |
 | pytorch_classification.py | Pulls all images from aperturedb with a certain property set by prepare_aperturedb.py script , and classifies them using alexnet | ``python pytorch_classification.py`` |
-| pytorch_classification.ipynb | It does the same operation as ``pytorch_classification.py``. Also displays the classified images | Also available to read at [Aperturedb python documentation](https://docs.aperturedata.io/HowToGuides/Advanced/pytorch_classification) |
+| pytorch_classification.ipynb | It does the same operation as ``pytorch_classification.py``. Also displays the classified images | Also available to read at [Aperturedb python documentation](https://docs.aperturedata.io/guides/advanced/pytorch-classification) |
 
 ## Example 3: Similarity search using ApertureDB
 
@@ -43,7 +43,7 @@ The following files are under *similarity_search*
 
 | File | Description | instructions |
 | -----| ------------| -----|
-| similarity_search.ipynb | A notebook with some sample code for describing similarity search using aperturedb | Also available to read at [Aperturedb documentation](https://docs.aperturedata.io/HowToGuides/Applications/similarity_search)|
+| similarity_search.ipynb | A notebook with some sample code for describing similarity search using aperturedb | Also available to read at [Aperturedb documentation](https://docs.aperturedata.io/guides/applications/similarity-search)|
 | facenet.py | Face Recognition using facenet and pytorch | Is invoked indirectly |
 | add_faces.py | A Script to load celebA dataset into aperturedb | ``python add_faces.py``|
 
@@ -53,8 +53,8 @@ The following files are under *rest_api*
 
 | File | Description | instructions |
 | -----| ------------| -----|
-| rest_api.py | Dual-version HTTP access with ConnectorRest and streamed raw image responses | ``python rest_api.py``|
-| rest_api.js | Dual-version HTTP access using fetch and raw multipart responses | Is included in index.html |
+| rest_api.py | HTTPS queries with ConnectorRest and streamed image downloads | ``python rest_api.py``|
+| rest_api.js | HTTP queries using fetch and multipart responses | Is included in index.html |
 | index.html | A web page that renders from responses from aperturedb | Serve with the API on the same origin, then enter the endpoint and credentials |
 
 ## Example 5: Adding Data to aperturedb with User defined models
@@ -63,15 +63,16 @@ The following files are under *loading_with_models*
 
 | File | Description | instructions |
 | -----| ------------| -----|
-| models.ipynb | A notebook with some sample code to add data using models | Also available to read at [Aperturedb model example](https://docs.aperturedata.io/HowToGuides/Ingestion/DataModels)|
+| models.ipynb | A notebook with some sample code to add data using models | Also available to read at [Aperturedb model example](https://docs.aperturedata.io/guides/data/data-models)|
 
-## Server compatibility
+## Connecting the examples
 
-SDK 1.0.2 supports server 0.20.0 and 1.0. Generators in this folder can bind to a
-client with `dataset.configure_server(client)`. `ParallelLoader` configures the
-generators before producing commands. Bind the generator before materializing
-a dataset into a plain list.
-Custom raw query generators keep their own command language.
+SDK 1.0.2 connects to ApertureDB 0.20.0 and 1.0.0 using native TCP with TLS by
+default. For HTTPS, use `ConnectorRest` or set `use_rest=True` in a connection
+profile and select the HTTP gateway port.
+
+Write custom raw query generators for the target server. Examples with
+application classes on media commands require ApertureDB 1.0.0.
 
 The Python REST example uses the normal SDK connection profile and HTTP(S)
 port. To upload and retrieve a local image, run:

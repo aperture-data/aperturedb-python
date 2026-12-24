@@ -1,4 +1,4 @@
-/* A small dual-version browser example. Binary response values stay raw. */
+/* A small browser example for ApertureDB 1.0. Binary response values stay raw. */
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const utf8 = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 const ascii = value => Uint8Array.from(value, character => character.charCodeAt(0));
@@ -12,14 +12,13 @@ function find(bytes, expected, start) {
     throw new Error('Incomplete multipart response.');
 }
 
-function decodeMultipart(bytes, contentType) {
+function decodeMultipart(bytes, contentType, arraySize, blobCount) {
     const match = contentType.match(/;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i);
     const boundary = match && (match[1] || match[2]);
     if (!boundary || boundary.length > 70 || !/^[\x21-\x7e]+$/.test(boundary)) {
         throw new Error('Invalid multipart boundary.');
     }
     const delimiter = ascii(`--${boundary}`);
-    const separator = ascii(`\r\n--${boundary}`);
     const crlf = ascii('\r\n');
     let offset = 0, json;
     const blobs = [];
@@ -29,8 +28,8 @@ function decodeMultipart(bytes, contentType) {
         if (matches(bytes, offset, ascii('--'))) {
             offset += 2;
             if (matches(bytes, offset, crlf)) offset += 2;
-            if (json === undefined || offset !== bytes.length) throw new Error('Incomplete multipart response.');
-            return { json, blobs, helloVersion: 2 };
+            if (json === undefined || blobs.length !== blobCount || offset !== bytes.length) throw new Error('Incomplete multipart response.');
+            return { json, blobs };
         }
         if (!matches(bytes, offset, crlf)) throw new Error('Invalid multipart separator.');
         offset += 2;
@@ -46,9 +45,13 @@ function decodeMultipart(bytes, contentType) {
         offset = end + 4;
         if (json === undefined) {
             if (headers['content-type'] !== 'application/json') throw new Error('Expected JSON metadata first.');
-            const jsonEnd = find(bytes, separator, offset);
+            const jsonEnd = offset + arraySize;
+            if (!matches(bytes, jsonEnd, crlf) ||
+                ('content-length' in headers && headers['content-length'] !== String(arraySize))) {
+                throw new Error('Invalid JSON byte count.');
+            }
             json = JSON.parse(utf8(bytes.subarray(offset, jsonEnd)));
-            if (json === null || typeof json !== 'object') throw new Error('Invalid result JSON.');
+            if (!Array.isArray(json)) throw new Error('Expected a result array.');
             offset = jsonEnd + 2;
         } else {
             if (headers['content-type'] !== 'application/octet-stream' || !/^\d+$/.test(headers['content-length'] || '')) {
@@ -64,16 +67,44 @@ function decodeMultipart(bytes, contentType) {
     }
 }
 
-function decodeReply(bytes, contentType, helloHeader) {
-    if (/^multipart\/mixed(?:\s*;|$)/i.test(contentType)) {
-        if (helloHeader !== '2') throw new Error('Unsupported HTTP hello version.');
-        return decodeMultipart(bytes, contentType);
+const responseFields = new Set(['version', 'array-size', 'blob-count', 'outcome', 'code', 'expected-blobs', 'received-blobs']);
+
+function decodeReply(bytes, headers, status) {
+    for (const name of headers.keys()) {
+        if (name.startsWith('aperturedb-') && !responseFields.has(name.slice('aperturedb-'.length))) {
+            throw new Error('Unknown ApertureDB response field.');
+        }
     }
-    if (helloHeader !== null && helloHeader !== '1') throw new Error('Unsupported HTTP hello version.');
-    const reply = JSON.parse(utf8(bytes));
-    if (!reply || !('json' in reply) || !Array.isArray(reply.blobs)) throw new Error('Invalid legacy response.');
-    return { json: reply.json, helloVersion: 1,
-        blobs: reply.blobs.map(value => Uint8Array.from(atob(value), character => character.charCodeAt(0))) };
+    const value = name => headers.get('ApertureDB-' + name);
+    const uint = name => {
+        const raw = value(name);
+        if (!/^\d{1,10}$/.test(raw) || Number(raw) > 0xffffffff) throw new Error('Invalid ' + name);
+        return Number(raw);
+    };
+    if (value('Version') !== '3') throw new Error('Expected ApertureDB protocol version 3.');
+    const type = headers.get('content-type') || '';
+    if (!/^multipart\/mixed(?:\s*;|$)/i.test(type)) throw new Error('Expected a multipart response.');
+    const outcome = value('Outcome');
+    const code = value('Code');
+    const header = { version: 3, status, outcome };
+    if (status === 200) {
+        if (outcome !== 'applied' || code !== null) throw new Error('Invalid success header.');
+    } else {
+        if (status < 400 || status > 599 || !code || !/^[a-z0-9_]+$/.test(code) ||
+            !['applied', 'rolled_back', 'rejected', 'unknown'].includes(outcome)) {
+            throw new Error('Invalid error header.');
+        }
+        header.code = code;
+    }
+    if (code === 'blob_count_mismatch') {
+        header.expected_blobs = uint('Expected-Blobs');
+        header.received_blobs = uint('Received-Blobs');
+    } else if (value('Expected-Blobs') !== null || value('Received-Blobs') !== null) {
+        throw new Error('Unexpected blob diagnostics.');
+    }
+    const count = uint('Blob-Count');
+    if (count >= 1 << 24) throw new Error('Invalid blob count.');
+    return { header, ...decodeMultipart(bytes, type, uint('Array-Size'), count) };
 }
 
 async function readResponse(response) {
@@ -97,48 +128,65 @@ async function readResponse(response) {
     const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-    return decodeReply(bytes, response.headers.get('content-type') || '',
-        response.headers.get('ApertureDB-Hello-Version'));
+    return decodeReply(bytes, response.headers, response.status);
 }
 
-async function postQuery(url, query, blobs, token, version) {
+async function postQuery(url, query, blobs, token) {
     const body = new FormData();
-    body.append('query', JSON.stringify(query));
+    const array = JSON.stringify(query);
+    body.append('query', array);
     for (const file of blobs) {
         body.append('blobs', new Blob([file], { type: 'application/octet-stream' }), 'blobs');
     }
-    const headers = { 'ApertureDB-Hello-Version': String(version) };
+    const headers = { 'ApertureDB-Version': '3',
+        'ApertureDB-Array-Size': String(new TextEncoder().encode(array).byteLength), 'ApertureDB-Blob-Count': String(blobs.length) };
     if (token) headers.Authorization = `Bearer ${token}`;
     // Redirects can replay a write. Failed requests require an explicit user action.
     const response = await fetch(url, { method: 'POST', headers, body, redirect: 'error' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}; the request was not replayed.`);
     return readResponse(response);
 }
 
+function checkReply(query, reply) {
+    const { header, json, blobs } = reply;
+    const invalid = () => { throw new Error('The database returned an invalid response. Check your changes before retrying.'); };
+    if (!Array.isArray(json) || !header ||
+        (json.length !== query.length && (header.status === 200 || json.length || blobs.length))) invalid();
+    let failure;
+    json.forEach((entry, index) => {
+        const [name] = Object.keys(query[index]);
+        if (Object.keys(entry ?? {}).length !== 1 || !Object.hasOwn(entry, name)) invalid();
+        const detail = entry[name];
+        if (detail === null && header.status !== 200) return;
+        if (!Number.isInteger(detail?.status) || 'command_index' in detail || 'code' in detail || 'outcome' in detail) invalid();
+        if (detail.status < 0 || detail.status > 2) {
+            if (typeof detail.info !== 'string' || !detail.info.trim()) invalid();
+            failure ??= { ...detail, command_index: index };
+        }
+    });
+    if (failure || header.status !== 200) {
+        const info = failure?.info || (header.code === 'write_unconfirmed'
+            ? 'Check whether your changes were saved before retrying.' : header.code.replaceAll('_', ' '));
+        const message = failure ? 'Command [' + failure.command_index + '] · ' + info : info;
+        throw Object.assign(new Error(message), failure,
+            { query_status: header.status, outcome: header.outcome, code: header.code, reply });
+    }
+    return reply;
+}
+
 function setupExample() {
-    let token = null, version = null, endpoint = '';
+    let token = null, endpoint = '';
     const output = document.getElementById('output');
     const form = document.getElementById('addimage');
     const show = value => { output.textContent += `${typeof value === 'string' ? value : JSON.stringify(value, null, 2)}\n`; };
-    const run = async (query, blobs = []) => postQuery(endpoint, query, blobs, token, version);
-    const check = reply => {
-        if (!Array.isArray(reply.json) || reply.json.some(command => Object.values(command)[0].status < 0)) {
-            throw new Error(JSON.stringify(reply.json));
-        }
-        return reply.json;
-    };
+    const run = async (query, blobs = []) => checkReply(query, await postQuery(endpoint, query, blobs, token));
     const listImages = async () => {
-        const options = { blobs: false, limit: 10 };
-        if (version === 2) options.uniqueids = true;
-        else options.results = { uniqueids: true };
-        const metadata = check(await run([{ FindImage: options }]));
+        const options = { blobs: false, limit: 10, uniqueids: true };
+        const { json: metadata } = await run([{ FindImage: options }]);
         show(metadata);
         const first = (metadata[0].FindImage.entities || [])[0];
         if (!first) return show('Upload an image to display a preview.');
-        const find = { blobs: true, as_format: 'png', constraints: version === 2 ?
-            ['$_uniqueid', '==', first._uniqueid] : { _uniqueid: ['==', first._uniqueid] } };
+        const find = { blobs: true, as_format: 'png', constraints: ['$_uniqueid', '==', first._uniqueid] };
         const reply = await run([{ FindImage: find }]);
-        check(reply);
         const preview = document.getElementById('preview');
         preview.replaceChildren();
         for (const bytes of reply.blobs) {
@@ -158,12 +206,11 @@ function setupExample() {
         try {
             endpoint = new URL(document.getElementById('endpoint').value, window.location.href).href;
             if (!endpoint.endsWith('/')) endpoint += '/';
-            // An empty query is harmless discovery; no GetStatus.version lookup.
-            version = (await postQuery(endpoint, [], [], null, 2)).helloVersion;
-            const auth = check(await run([{ Authenticate: {
+            const { json: auth } = await run([{ Authenticate: {
                 username: document.getElementById('username').value,
-                password: document.getElementById('password').value } }]));
-            token = auth[0].Authenticate.token ?? auth[0].Authenticate.session_token;
+                password: document.getElementById('password').value } }]);
+            token = auth[0].Authenticate.token;
+            if (typeof token !== 'string' || !token.trim()) throw new Error('No session token returned.');
             show('Connected.');
             form.querySelector('button').disabled = false;
             await listImages();
@@ -176,9 +223,9 @@ function setupExample() {
         try {
             const file = document.getElementById('fileupload').files[0];
             if (!file) throw new Error('Select an image first.');
-            const options = { properties: { rest_api_example_id: Date.now() } };
-            if (version === 2) options.class = document.getElementById('imageclass').value;
-            show(check(await run([{ AddImage: options }], [file])));
+            const options = { class: document.getElementById('imageclass').value,
+                properties: { rest_api_example_id: Date.now() } };
+            show((await run([{ AddImage: options }], [file])).json);
             await listImages();
         } catch (error) { show(error.message); }
         finally { button.disabled = false; }
@@ -186,4 +233,4 @@ function setupExample() {
 }
 
 if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', setupExample);
-if (typeof module !== 'undefined') module.exports = { decodeMultipart, decodeReply, postQuery };
+if (typeof module !== 'undefined') module.exports = { decodeMultipart, decodeReply, postQuery, checkReply };
