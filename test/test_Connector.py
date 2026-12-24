@@ -11,24 +11,31 @@ class TestConnector:
         assert connector.check_status(res1) == 0
 
         # Test case 2: first is ok, second is negative
-        res2 = [{"FindImage": {"status": 0}}, {"FindImage": {"status": -4}}]
+        res2 = [{"FindImage": {"status": 0}}, {
+            "FindImage": {"status": -4, "info": "File missing"}}]
         assert connector.check_status(res2) == -4
 
         # Test case 3: first is negative, second is ok
-        res3 = [{"FindImage": {"status": -1}}, {"FindImage": {"status": 0}}]
+        res3 = [{"FindImage": {"status": -1, "info": "File missing"}},
+                {"FindImage": {"status": 0}}]
         assert connector.check_status(res3) == -1
 
-        # Test case 4: deeply nested dict
-        res4 = {"FindImage": {"status": 0}}
-        assert connector.check_status(res4) == 0
+        records = [{"FindEntity": {"status": 0, "entities": [{"status": -1}]}}]
+        assert connector.check_status(records) == 0
+        assert connector.check_status(
+            {"status": 3, "info": "Expected one match."}) == -2
 
-        # Test case 5: nested ok, nested negative
-        res5 = [{"AddImage": {"status": 0}}, {"AddEntity": {"status": -3}}]
-        assert connector.check_status(res5) == -3
-
-        # Test case 6: multiple keys in a single dict (tests values traversal)
-        res6 = {"FindImage": {"status": 0}, "FindEntity": {"status": -4}}
-        assert connector.check_status(res6) == -4
+    def test_invalid_results_do_not_look_successful(self):
+        connector = Connector(connect=False)
+        assert not connector.last_query_ok()
+        for response in ([], {"status": 0}, {"FindEntity": {"status": 0}},
+                         [{"FindEntity": {"entities": [{"status": 0}]}}],
+                         [{"FindEntity": {"status": False}}],
+                         [{"FindEntity": {"status": 0}}, {"AddEntity": None}],
+                         [{"FindEntity": {"status": 0, "code": "internal_error"}}],
+                         [{"FindImage": {"status": 0}, "FindEntity": {"status": -4}}],
+                         [{"FindEntity": {"status": -1}}]):
+            assert connector.check_status(response) == -2
 
     def test_close_partially_initialized(self):
         # Test that close() does not throw if called before self.conn is set.

@@ -78,14 +78,12 @@ def db(request):
     return db
 
 
-def check_response_regressions(queries, input_blobs, responses, output_blobs):
-    if issubclass(type(responses), list):
-        # Check that responses have no blobs
-        first_command = list(responses[0].keys())[0]
-        assert "blobs_start" not in responses[0][
-            first_command], f"{responses[0]=}"
-    else:
-        assert responses["status"] in [-1, 3],  f"{responses=}"
+def check_response_regressions(queries, input_blobs, responses, output_blobs, input_index):
+    assert len(responses) == len(queries)
+    assert not output_blobs
+    assert all("blobs_start" not in next(iter(entry.values()))
+               for entry in responses)
+    assert type(input_index) is int and input_index >= 0
 
 
 @pytest.fixture()
@@ -150,7 +148,7 @@ def insert_data_from_csv(db, request):
                             f"{expected_indices=}, {observed_indices=}"
                         )
                         assert prop in observed_indices[tp][cls], err_msg
-        assert loader.error_counter == 0
+        assert (loader.error_counter > 0) == (expected_error_count > 0)
         assert len(data) - \
             loader.get_succeeded_queries() == expected_error_count
         if loader_result_lambda is not None:

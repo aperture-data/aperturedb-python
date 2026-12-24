@@ -95,14 +95,6 @@ class BlobNewestDataCSV(CSVParser.CSVParser):
         self.entity = entity_class
         self.keys_set = False
         super().__init__(filename, **kwargs)
-        # these tell the query set code how many blobs and commands to expect in each query
-        # query #1 = 1 blob, 1 command.
-        # query #2 = 0 blobs, 1 command.
-        # query #3 = 1 blob, 2 commands.
-
-        # defintion of how many blobs and commands to expect per query, for ParallelQuerySet.
-        self.blobs_per_query = [1, 0, 1]
-        self.commands_per_query = [1, 1, 2]
         self._setupkeys()
 
         self._generated_cache = {}
@@ -213,22 +205,10 @@ class BlobNewestDataCSV(CSVParser.CSVParser):
         idx = self.df.index.start + idx
         query_set = []
 
-        # process is; add if not existing ( # Pt 1 )
-        # if existing
-        # if blob checks pass ( or there are none ) - update metadata ( Pt 2 )
-        # if blob check FAILS
-        # delete ( Pt 3 )
-        # re-add ( Pt 4 )
-
-        # In terms of the blobs/commands per query -
-        # query #1 - add, 1 blob, 1 command.
-        # query #2 - update. 0 blobs, 1 command.
-        # query # - delete/re-add 1 blob( for re-add )  2 commands.
-
+        # Set 0 adds the object if it is missing.
         self.constraint_keyword = "if_not_found"
         self.command = "Add" + self.entity
 
-        # Part 1
         properties = self.parse_properties(idx)
         constraints = self.parse_constraints(idx)
         # we add generated prop, but do not test generated constraints, as they are used to differentiate between
@@ -238,7 +218,7 @@ class BlobNewestDataCSV(CSVParser.CSVParser):
 
         entity_add = self._parsed_command(idx, None, constraints, properties)
 
-        # Part 2
+        # Set 1 updates metadata when the existing blob matches.
         condition_add_failed = {"results": {0: {"status": ["==", 2]}}}
         self.command = "Update" + self.entity
         update_constraints = self.parse_constraints(idx)
@@ -254,7 +234,7 @@ class BlobNewestDataCSV(CSVParser.CSVParser):
         entity_update = self._parsed_command(
             idx, None, update_constraints, properties)
 
-        # Part 3
+        # Set 2 replaces the blob if the metadata update found no match.
         condition_add_and_update_failed = {"results": {
             0: {"status": ["==", 2]},  # exists
             1: {"count": ["==", 0]},  # but didn't update.

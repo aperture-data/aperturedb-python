@@ -17,8 +17,10 @@ class EntityWithResponseDataCSV(EntityDataCSV):
         super().__init__(filename)
         self.requests = requests
         self.responses = responses
+        self.input_indices = []
 
-    def response_handler(self, request, input_blob, response, output_blob):
+    def response_handler(self, request, input_blob, response, output_blob, input_index):
+        self.input_indices.append(input_index)
         self.requests.append(request)
         self.responses.append(response)
 
@@ -34,21 +36,9 @@ class GeneratorWithNCommands(Subscriptable):
         return self.elements
 
     def getitem(self, subscript):
-        query = []
-        blobs = []
-        for i in range(self.commands_per_query):
-            query.append({
-                "FindEntity": {
-
-                }
-            })
-        buff = None
-        with open(__file__, "rb") as ins:
-            buff = ins.read()
-
-        for i in range(self.blobs_per_query):
-            blobs.append(buff)
-
+        query = [{"AddBlob": {"class": "File"}} if i < self.blobs_per_query
+                 else {"FindEntity": {}} for i in range(self.commands_per_query)]
+        blobs = [bytes([i]) for i in range(self.blobs_per_query)]
         return query, blobs
 
 
@@ -81,7 +71,7 @@ class QGPersons(Subscriptable):
                 break
         return query, []
 
-    def response_handler(self, request, input_blob, response, output_blob):
+    def response_handler(self, request, input_blob, response, output_blob, input_index):
         self.requests.append(request)
         self.responses.append(response)
         if output_blob is not None and len(output_blob) > 0:
@@ -90,18 +80,15 @@ class QGPersons(Subscriptable):
 
 class QGPersonsBadHandler(QGPersons):
     def response_handler(self, request, input_blob):
-        self.requests.append(request)
-        self.responses.append(response)
-        if output_blob is not None and len(output_blob) > 0:
-            self.response_blobs.append(output_blob)
+        raise AssertionError("An invalid callback must not be invoked")
 
 
 class QGPersonsIndex(QGPersons):
-    def response_handler(self, request, input_blob, response, output_blob, index):
-        self.requests[index] = request
-        self.responses[index] = response
+    def response_handler(self, request, input_blob, response, output_blob, input_index):
+        self.requests[input_index] = request
+        self.responses[input_index] = response
         if output_blob is not None and len(output_blob) > 0:
-            self.response_blobs[index] = output_blob
+            self.response_blobs[input_index] = output_blob
 
 
 class QGImages(QGPersons):
@@ -125,9 +112,8 @@ class QGSetPersonAndImages(Subscriptable):
         self.requests = requests
         self.responses = responses
         self.request_blobs = request_blobs
+        self.input_indices = {}
         self.max_commands = max_commands
-        self.commands_per_query = [1, 1]
-        self.blobs_per_query = [0, 1]
 
     def __len__(self):
         return self.max_commands
@@ -164,8 +150,9 @@ class QGSetPersonAndImages(Subscriptable):
         set_blobs = [entity_blobs, image_blobs]
         return [query_set], [set_blobs]
 
-    def response_handler(self, set_id, request, input_blob, response, output_blob):
-        if not set_id in self.requests:
+    def response_handler(self, set_id, request, input_blob, response, output_blob, input_index):
+        self.input_indices.setdefault(set_id, []).append(input_index)
+        if set_id not in self.requests:
             self.requests[set_id] = []
             self.responses[set_id] = []
             self.request_blobs[set_id] = []
@@ -181,46 +168,17 @@ def mock_query(self, request, blobs):
     self.response = [{k: {"status": 0} for k in c} for c in request]
     return self.response, []
 
-# Fake DB query. Depending in the transaction, return a response increasing number of images.
-# Also add a item (int) to the blobs list for each image returned (to simulate the image data)
-# The number of blobs returned is validated at the end.
+
+def query_with_images(self, request, blobs):
+    responses = [{"FindImage": {"returned": i + 1, "blobs_start": i * (i + 1) // 2,
+                                "status": 0}} for i in range(len(request))]
+    return responses, list(range(len(request) * (len(request) + 1) // 2))
 
 
-def query_mocker_factory(response_blobs_count):
-    def mock_query(self, request, blobs):
-        self.response = 0
-        mock_responses = [{
-            "FindImage": {
-                "returned": (i + 1),
-                "status": 0
-            }
-        } for i, c in enumerate(request)]
-        mock_blobs = [i for i in range(
-            int(response_blobs_count * len(request)))]
-        return mock_responses, mock_blobs
-    return mock_query
-
-
-def set_query_mocker_factory(response_blobs_count):
-    # we return that entity "exists" for odd numbered
-    # requests, this allows us to verify the results
-    #  properly filter passed in blobs.
-    # also return 0 for addimage.
-    def mock_query(self, request, blobs):
-        cmd_is_image = "AddImage" in request[0].keys()
-        cmd = "AddImage" if cmd_is_image else "AddEntity"
-
-        mock_responses = [{
-            cmd: {
-                "returned": (i + 1),
-                "status": 0 if i % 2 == 0 or cmd_is_image else 2
-            }
-        } for i, c in enumerate(request)]
-        mock_blobs = [i for i in range(
-            int(response_blobs_count * len(request)))]
-        self.response = mock_responses
-        return mock_responses, mock_blobs if cmd_is_image else []
-    return mock_query
+def set_query(self, request, blobs):
+    # Entity rows at odd positions already exist, so only even rows add images.
+    return [{name: {"returned": i + 1, "status": 2 if name == "AddEntity" and i % 2 else 0}}
+            for i, command in enumerate(request) for name in command], []
 
 
 class TestResponseHandler():
@@ -236,9 +194,9 @@ class TestResponseHandler():
                             r, b: mock_query(s, r, b))
         self.cleanDB()
         logger.warning(f"{records_count}")
-        persons = EntityWithResponseDataCSV(
+        source = EntityWithResponseDataCSV(
             "./input/persons.adb.csv", self.requests, self.responses)
-        persons = persons[:records_count]
+        persons = source[:records_count]
         loader = ParallelLoader(db)
         loader.ingest(persons, batchsize=99,
                       numthreads=31,
@@ -246,23 +204,24 @@ class TestResponseHandler():
         assert loader.error_counter == 0
 
         assert len(persons) == records_count
+        assert sorted(source.input_indices) == list(range(records_count))
         logger.info(self.responses)
         assert len(self.responses) == records_count
         logger.info(self.requests)
         assert len(self.requests) == records_count
 
-    @pytest.mark.parametrize("commands_blobs", combinations(range(1, 4), 2))
+    @pytest.mark.parametrize("commands_blobs", list(combinations(range(1, 4), 2)))
     def test_varying_commands_blobs(self, db, commands_blobs, monkeypatch):
         monkeypatch.setattr(Connector, "query", lambda s,
                             r, b: mock_query(s, r, b))
-        i, j  = commands_blobs
+        j, i = commands_blobs
         generator = GeneratorWithNCommands(i, j)
         querier = ParallelQuery(db, dry_run=True)
         querier.query(generator, batchsize=99,
                       numthreads=31,
                       stats=True)
-        assert querier.commands_per_query == i
-        assert querier.blobs_per_query == j
+        assert querier.get_succeeded_commands() == i * len(generator)
+        assert querier.get_succeeded_queries() == len(generator)
 
     @pytest.mark.parametrize("cpq", range(1, 11))
     def test_varying_response(self, db, utils, cpq):
@@ -287,6 +246,7 @@ class TestResponseHandler():
         querier.query(generator, batchsize=100,
                       numthreads=1,
                       stats=True)
+        assert len(self.requests) == len(self.responses) == len(generator)
         dist_by_ages = {}
         for req, resp in zip(self.requests, self.responses):
             logger.debug(req)
@@ -301,17 +261,16 @@ class TestResponseHandler():
             assert dist_by_ages[k] == dist["age"][k]
 
     def test_response_blobs(self, db, utils, monkeypatch):
-        # 5.5 makes blob result uneven number compared to query count
-        monkeypatch.setattr(Connector, "query", lambda s, r,
-                            b: query_mocker_factory(5.5)(s, r, b))
         self.cleanDB()
         self.response_blobs = []
         generator = QGImages(self.requests, self.responses,
                              1, self.response_blobs)
         querier = ParallelQuery(db)
+        monkeypatch.setattr(Connector, "query", query_with_images)
         querier.query(generator, batchsize=99,
                       numthreads=31,
                       stats=True)
+        assert len(self.responses) == len(generator)
         assert len(self.response_blobs) == len(self.responses)
         for i, resp in enumerate(self.responses):
             for key in resp[0]:
@@ -321,8 +280,7 @@ class TestResponseHandler():
 
     @pytest.mark.parametrize("max_commands", range(1, 7, 3))
     def test_set_response(self, db, utils, max_commands, monkeypatch):
-        monkeypatch.setattr(Connector, "query", lambda s, r,
-                            b: set_query_mocker_factory(5.5)(s, r, b))
+        monkeypatch.setattr(Connector, "query", set_query)
         self.cleanDB()
         self.requests = {}
         self.responses = {}
@@ -335,6 +293,10 @@ class TestResponseHandler():
                       stats=True)
 
         assert querier.error_counter == 0
+        assert generator.input_indices == {
+            0: list(range(max_commands)),
+            1: list(range(0, max_commands, 2)),
+        }
         for i, set_key in enumerate(self.responses):
             if set_key in self.response_blobs:
                 expected_blobs = 0
@@ -374,8 +336,8 @@ class TestResponseHandler():
         querier.query(generator, batchsize=100,
                       numthreads=1,
                       stats=True)
-        # req and resp are dict mapping index number to query.
-        for reqk, respk in zip(self.requests.keys(), self.responses.keys()):
+        assert self.requests.keys() == self.responses.keys() == set(range(len(generator)))
+        for reqk in self.requests:
             req = self.requests[reqk]
             age_group = req[0]["FindEntity"]["constraints"][1][2]
             # in QGPersonIndex, age_group[1] is created by taking index
@@ -426,6 +388,7 @@ class TestResponseHandler():
                     }
                 }, {
                     "UpdateImage": {
+                        "constraints": ["$image_id", "==", image_id],
                         "properties": {
                             self.field: label
                         }
@@ -433,9 +396,9 @@ class TestResponseHandler():
                 }]
                 return q, []
 
-            def response_handler(self, q, b, r, r_b):
+            def response_handler(self, q, b, r, r_b, input_index):
                 try:
-                    count  = r[0]["FindImage"].get("count", 0)
+                    count = r[0]["FindImage"].get("count", 0)
                     if count == 1:
                         img_id = r[0]["FindImage"]["entities"][0]["image_id"]
                         self.changed_ids.append(img_id)
@@ -450,137 +413,24 @@ class TestResponseHandler():
         new_labels = ["Silo", "Silo", "Silo"]
 
         def mock_query(self, request, blobs):
-            responses = []
-            for i, c in enumerate(request):
-                # simulate aborting after 2 commands (1 pair out of a batch)
-                if i >= 2:
-                    break
-                if "FindImage" in c:
-                    responses.append({
-                        "FindImage": {
-                            "status": 0,
-                            "count": 1,
-                            "entities": [{"image_id": "img1"}]
-                        }
-                    })
-                elif "UpdateImage" in c:
-                    responses.append({
-                        "UpdateImage": {
-                            "status": 0
-                        }
-                    })
-            self.response = responses
-            self.blobs = []
-            return responses, []
+            if "GetStatus" in request[0]:
+                return [{"GetStatus": {"status": 0}}], []
+            # Returning one pair truncates the first batch but completes the last.
+            image_id = request[0]["FindImage"]["constraints"][1][2]
+            return [
+                {"FindImage": {"status": 0, "count": 1,
+                               "entities": [{"image_id": image_id}]}},
+                {"UpdateImage": {"status": 0}},
+            ], []
 
         monkeypatch.setattr(Connector, "query", mock_query)
-        monkeypatch.setattr(Connector, "last_query_ok", lambda self: True)
-        monkeypatch.setattr(Connector, "clone", lambda self: self)
 
         generator = UpdateAndCheckImageLabel(
             imgids, field, new_labels, changed_ids)
         querier = ParallelQuery(db)
         querier.query(generator, numthreads=1, batchsize=2, stats=False)
 
-        assert len(changed_ids) == 2
-
-    def test_error_handler_total_failure(self, db, monkeypatch):
-        from aperturedb.QueryGenerator import QueryGenerator
-        from aperturedb.ParallelQuery import ParallelQuery
-        from aperturedb.Connector import Connector
-
-        class QGErrorHandlerFailure(QueryGenerator):
-            def __init__(self):
-                self.error_handler_called = False
-
-            def __len__(self):
-                return 1
-
-            def getitem(self, idx):
-                return [{"FindImage": {}}], []
-
-            def error_handler(self, q, r, b):
-                self.error_handler_called = True
-
-        def mock_query(self, request, blobs):
-            self.response = {"status": -1, "info": "Transaction failed"}
-            self.blobs = []
-            return self.response, []
-
-        monkeypatch.setattr(Connector, "query", mock_query)
-        monkeypatch.setattr(Connector, "last_query_ok", lambda self: False)
-        monkeypatch.setattr(Connector, "clone", lambda self: self)
-
-        generator = QGErrorHandlerFailure()
-        querier = ParallelQuery(db)
-        querier.query(generator, numthreads=1, batchsize=1, stats=False)
-
-        assert generator.error_handler_called
-
-    def test_error_handler_partial_error(self, db, monkeypatch):
-        from aperturedb.QueryGenerator import QueryGenerator
-        from aperturedb.ParallelQuery import ParallelQuery
-        from aperturedb.Connector import Connector
-
-        class QGErrorHandlerPartial(QueryGenerator):
-            def __init__(self):
-                self.error_handler_called = False
-
-            def __len__(self):
-                return 1
-
-            def getitem(self, idx):
-                return [{"FindImage": {}}, {"AddImage": {}}], []
-
-            def error_handler(self, q, r, b):
-                self.error_handler_called = True
-
-        def mock_query(self, request, blobs):
-            self.response = [{"FindImage": {"status": 0}},
-                             {"AddImage": {"status": 1}}]
-            self.blobs = []
-            return self.response, []
-
-        monkeypatch.setattr(Connector, "query", mock_query)
-        monkeypatch.setattr(Connector, "last_query_ok", lambda self: True)
-        monkeypatch.setattr(Connector, "clone", lambda self: self)
-
-        generator = QGErrorHandlerPartial()
-        querier = ParallelQuery(db)
-        querier.query(generator, numthreads=1, batchsize=1, stats=False)
-
-        assert generator.error_handler_called
-
-    def test_error_handler_success(self, db, monkeypatch):
-        from aperturedb.QueryGenerator import QueryGenerator
-        from aperturedb.ParallelQuery import ParallelQuery
-        from aperturedb.Connector import Connector
-
-        class QGErrorHandlerSuccess(QueryGenerator):
-            def __init__(self):
-                self.error_handler_called = False
-
-            def __len__(self):
-                return 1
-
-            def getitem(self, idx):
-                return [{"FindImage": {}}, {"AddImage": {}}], []
-
-            def error_handler(self, q, r, b):
-                self.error_handler_called = True
-
-        def mock_query(self, request, blobs):
-            self.response = [{"FindImage": {"status": 0}},
-                             {"AddImage": {"status": 0}}]
-            self.blobs = []
-            return self.response, []
-
-        monkeypatch.setattr(Connector, "query", mock_query)
-        monkeypatch.setattr(Connector, "last_query_ok", lambda self: True)
-        monkeypatch.setattr(Connector, "clone", lambda self: self)
-
-        generator = QGErrorHandlerSuccess()
-        querier = ParallelQuery(db)
-        querier.query(generator, numthreads=1, batchsize=1, stats=False)
-
-        assert not generator.error_handler_called
+        assert changed_ids == [3]
+        assert querier.error_counter == 1
+        assert querier.get_succeeded_queries() == 1
+        assert querier.get_succeeded_commands() == 2

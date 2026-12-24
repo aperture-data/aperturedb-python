@@ -2,9 +2,9 @@ import hashlib
 import logging
 from aperturedb.Subscriptable import Subscriptable
 from aperturedb.Constraints import predicate
+from aperturedb.ServerCompatibility import is_legacy
 from aperturedb.transformers.transformer import Transformer
 from .clip import generate_embedding, descriptor_set
-from aperturedb.ServerCompatibility import hello_version
 
 logger = logging.getLogger(__name__)
 
@@ -19,12 +19,13 @@ class CLIPPyTorchEmbeddings(Transformer):
         """
         Args:
             data: Subscriptable object
-            search_set_name: Name of the [descriptorset](/query_language/Reference/descriptor_commands/desc_commands/AddDescriptor) to use for the search.
+            search_set_name: Name of the [descriptorset](/query-reference/commands/descriptors/AddDescriptor) to use for the search.
         """
         self.search_set_name = kwargs.pop(
             "search_set_name", descriptor_set)
         super().__init__(data, **kwargs)
         self._descriptorset_initialized = False
+        self._descriptor_key = "class"
 
     def getitem(self, subscript):
         x = self.data[subscript]
@@ -57,8 +58,8 @@ class CLIPPyTorchEmbeddings(Transformer):
                         serialized = generate_embedding(blob)
                         dim = len(serialized) // 4
                         utils = self.get_utils()
-                        self.hello_version = getattr(
-                            self, "hello_version", hello_version(getattr(utils, "client", None)))
+                        self._descriptor_key = "set" if is_legacy(
+                            utils.client) else "class"
                         success = utils.add_descriptorset(
                             self.search_set_name, dim=dim, metric=["CS"])
                         if success or self.search_set_name in utils.get_descriptorset_list():
@@ -83,14 +84,14 @@ class CLIPPyTorchEmbeddings(Transformer):
                         new_blobs.append(serialized)
                         desc_cmd = {
                             "AddDescriptor": {
-                                "class" if getattr(self, "hello_version", 1) >= 2 else "set": self.search_set_name,
+                                self._descriptor_key: self.search_set_name,
                                 "properties": {
                                     "image_sha256": image_sha256,
                                 },
                                 "if_not_found": predicate("image_sha256", "==", image_sha256),
                                 "connect": {
                                     "ref": cmd_dict["AddImage"]["_ref"],
-                                    **({"class": "has_descriptor"} if getattr(self, "hello_version", 1) >= 2 else {})
+                                    "class": "has_descriptor"
                                 }
                             }
                         }

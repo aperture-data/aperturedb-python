@@ -45,6 +45,15 @@ class Configuration:
     # Not stored in keys.
     token_lifetime: int = None
 
+    def __post_init__(self):
+        if self.port is None:
+            self.port = self.config_default_port(self.use_rest, self.use_ssl)
+        if self.port is None:
+            raise ValueError(
+                "Plaintext native connections require an explicit port")
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise ValueError("Port must be an integer between 1 and 65535")
+
     def __ssl_mode(self) -> str:
         if not self.use_ssl:
             mode = "SSL_OFF"  # with not use_ssl, we don't use SSL
@@ -107,10 +116,10 @@ class Configuration:
 
     @classmethod
     def config_default_port(cls, use_rest: bool, use_ssl: bool):
+        """Plaintext native access is opt-in and has no published default."""
         if use_rest:
             return DEFAULT_HTTPS_PORT if use_ssl else DEFAULT_HTTP_PORT
-        else:
-            return DEFAULT_TCP_PORT
+        return DEFAULT_TCP_PORT if use_ssl else None
 
     @classmethod
     def create_aperturedb_key(
@@ -191,7 +200,7 @@ class Configuration:
             port = int(port_match.group(1))
             host = host[:-1 * (len(port_match.group(1)) + 1)]
         else:
-            port = cls.config_default_port(use_rest, use_ssl)
+            port = None
 
         if is_compressed:
             try:

@@ -1,9 +1,8 @@
 """Optional live SDK compatibility matrix, with no cloud dependencies.
 
 Set ADB_COMPAT_ENDPOINTS to a JSON array of endpoint objects, for example:
-[{"port":55020,"hello_version":1}, {"port":55010,"hello_version":2},
- {"port":55220,"hello_version":1,"rest":true},
- {"port":55110,"hello_version":2,"rest":true}].
+[{"port":55010},
+ {"port":55110,"rest":true}].
 
 Endpoints may also specify host, use_ssl, ca_cert, and verify_hostname. The
 database username/password default to admin/admin and can be supplied through
@@ -22,13 +21,12 @@ from aperturedb.ConnectorRest import ConnectorRest
 
 class ProtocolCompatibilityTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv('ADB_COMPAT_ENDPOINTS'),
-                         'Set ADB_COMPAT_ENDPOINTS to test real 0.20 and 1.0 servers')
+                         'Set ADB_COMPAT_ENDPOINTS to test a real 1.0 server')
     def test_native_tls_http_and_streaming_matrix(self):
         endpoints = json.loads(os.environ['ADB_COMPAT_ENDPOINTS'])
         self.assertTrue(endpoints)
         for endpoint in endpoints:
-            with self.subTest(port=endpoint['port'], rest=endpoint.get('rest', False),
-                              version=endpoint['hello_version']):
+            with self.subTest(port=endpoint['port'], rest=endpoint.get('rest', False)):
                 self.exercise_endpoint(endpoint)
 
     def exercise_endpoint(self, endpoint):
@@ -41,20 +39,13 @@ class ProtocolCompatibilityTests(unittest.TestCase):
             ca_cert=endpoint.get('ca_cert'),
             verify_hostname=endpoint.get('verify_hostname', False))
         try:
-            version = endpoint['hello_version']
-            self.assertEqual(client.hello_version, version)
+            self.exercise_failures(client)
             for payload in (b'raw\x00\r\n\xff' * (16 * 1024), b''):
                 identifier = uuid.uuid4().hex
-                add = {'properties': {'transport_run': identifier}}
-                find = {'blobs': True}
-                # Raw query() preserves caller syntax. Helpers use the same
-                # hello selection for version-specific command generation.
-                if version == 2:
-                    add['class'] = 'TransportCompatibility' + identifier
-                    find.update(with_class=add['class'],
-                                constraints=['$transport_run', '==', identifier])
-                else:
-                    find['constraints'] = {'transport_run': ['==', identifier]}
+                add = {'class': 'TransportCompatibility' + identifier,
+                       'properties': {'transport_run': identifier}}
+                find = {'blobs': True, 'with_class': add['class'],
+                        'constraints': ['$transport_run', '==', identifier]}
                 response, blobs = client.query(
                     [{'AddBlob': add}, {'FindBlob': find}], [payload])
                 self.assert_success(response)
@@ -73,11 +64,43 @@ class ProtocolCompatibilityTests(unittest.TestCase):
                 response, blobs = client.query([{'GetStatus': {}}])
                 self.assert_success(response)
                 self.assertFalse(blobs)
-                self.assertEqual(client.hello_version, version)
+                self.assertEqual(client.response_header["version"], 3)
         finally:
             client.close()
 
+    def exercise_failures(self, client):
+        name = "TransportRollback" + uuid.uuid4().hex
+        upload = {"AddBlob": {"class": name}}
+        result, blobs = client.query([upload])
+        self.assertEqual((result, blobs), ([], []))
+        self.assertEqual(result.header, {
+            "version": 3, "status": 400, "outcome": "rejected",
+            "code": "blob_count_mismatch", "expected_blobs": 1, "received_blobs": 0})
+        self.assertFalse(client.last_query_ok())
+
+        payload = b"diagnostic data\x00\xff"
+        commands = [upload, {"FindBlob": {"with_class": name, "blobs": True}},
+                    {"FindEntity": {"with_class": name, "unique": True}}, {"GetStatus": {}}]
+        # These whitespace bytes belong to the command array on both transports.
+        query = " \n" + json.dumps(commands) + "\t "
+        with client.query_stream(query, [payload]) as stream:
+            self.assertEqual(stream.header, {
+                "version": 3, "status": 409, "outcome": "rolled_back", "code": "unexpected_count"})
+            self.assertEqual(stream.json[0]["AddBlob"]["status"], 0)
+            self.assertEqual(stream.json[1]["FindBlob"]["blobs_start"], 0)
+            self.assertEqual(stream.json[2]["FindEntity"]["status"], 3)
+            self.assertEqual(stream.json[3], {"GetStatus": None})
+            self.assertEqual([blob.read() for blob in stream.blobs], [payload])
+        self.assertFalse(client.last_query_ok())
+        current, _ = client.query(
+            [{"FindBlob": {"with_class": name, "results": {"count": True}}}])
+        self.assertEqual(current[0]["FindBlob"]["count"], 0)
+        self.assertEqual(result.header["code"], "blob_count_mismatch")
+
     def assert_success(self, response):
+        self.assertEqual(response.header, {
+                         "version": 3, "status": 200, "outcome": "applied"})
+
         self.assertIsInstance(response, list, response)
         for command in response:
             self.assertEqual(next(iter(command.values()))

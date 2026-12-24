@@ -84,7 +84,7 @@ def test_variable_annotation_counts():
 @patch('aperturedb.transformers.transformer.Transformer.get_utils')
 def test_video_properties(mock_get_utils):
     mock_utils = mock_get_utils.return_value
-    mock_utils.get_indexed_props.return_value = []
+    mock_utils._has_index.return_value = False
 
     dummy_video_data = b"fake_video_blob_content"
     data = [
@@ -110,13 +110,14 @@ def test_video_properties(mock_get_utils):
         ], [dummy_video_data]),
     ]
 
-    dummy_data = DummyData(data)
+    dummy_data = ClassedData(data, "Clips")
     vp = VideoProperties(dummy_data)
 
     # Verify index creation
-    mock_utils.get_indexed_props.assert_called_with("_Video")
+    mock_utils._has_index.assert_called_with(
+        "entity", "video:Clips", "adb_data_source", None, include_disabled=True)
     mock_utils.create_entity_index.assert_called_with(
-        "_Video", "adb_data_source")
+        "video:Clips", "adb_data_source")
 
     for i in range(len(data)):
         res = vp[i]
@@ -139,7 +140,7 @@ def test_video_properties(mock_get_utils):
 @patch('aperturedb.transformers.image_properties.Image.open')
 def test_image_properties(mock_image_open, mock_get_utils):
     mock_utils = mock_get_utils.return_value
-    mock_utils.get_indexed_props.return_value = []
+    mock_utils._has_index.return_value = False
 
     mock_pil = MagicMock()
     mock_pil.width = 800
@@ -902,7 +903,7 @@ def test_bounding_box_properties_early_return():
 @patch('aperturedb.transformers.video_properties.hashlib.sha256')
 def test_video_properties_exception_handling(mock_sha256, mock_get_utils):
     mock_utils = mock_get_utils.return_value
-    mock_utils.get_indexed_props.return_value = []
+    mock_utils._has_index.return_value = False
 
     mock_sha256.side_effect = Exception("Test Exception")
 
@@ -946,7 +947,7 @@ def test_bounding_box_properties_exception_handling(mock_logger):
 def test_image_properties_exception_handling(
         mock_image_open, mock_get_utils, mock_logger):
     mock_utils = mock_get_utils.return_value
-    mock_utils.get_indexed_props.return_value = []
+    mock_utils._has_index.return_value = False
 
     # Make Image.open raise an exception
     mock_image_open.side_effect = Exception("Image load error")
@@ -1052,7 +1053,7 @@ def test_video_properties_init_exception(mock_get_utils, mock_logger):
 @patch('aperturedb.transformers.image_properties.logger')
 def test_image_properties_missing_blob(mock_logger, mock_get_utils):
     mock_utils = mock_get_utils.return_value
-    mock_utils.get_indexed_props.return_value = []
+    mock_utils._has_index.return_value = False
 
     # Missing blob for AddImage
     data = [([{"AddImage": {}}], [])]
@@ -1072,7 +1073,7 @@ def test_image_properties_missing_blob(mock_logger, mock_get_utils):
 @patch('aperturedb.transformers.video_properties.logger')
 def test_video_properties_missing_blob(mock_logger, mock_get_utils):
     mock_utils = mock_get_utils.return_value
-    mock_utils.get_indexed_props.return_value = []
+    mock_utils._has_index.return_value = False
 
     data = [([{"AddVideo": {}}], [])]
     dummy_data = DummyData(data)
@@ -1375,26 +1376,6 @@ def test_facenet_embedding_generation_fails(mock_get_utils):
         assert "AddImage" in res[0][0]
 
 
-def test_transformer_getattr():
-    data = [([{"AddImage": {}}], [b"dummy"])]
-
-    class DummyDataWithAttr(DummyData):
-        def __init__(self, d):
-            super().__init__(d)
-            self.use_dask = True
-            self.commands_per_query = 10
-            self.other_attr = "should not delegate"
-
-    dummy_data = DummyDataWithAttr(data)
-    transformer = Transformer(dummy_data)
-
-    assert transformer.use_dask is True
-    assert transformer.commands_per_query == 10
-
-    with pytest.raises(AttributeError):
-        _ = transformer.other_attr
-
-
 @patch('aperturedb.transformers.transformer.create_connector')
 def test_transformer_get_client(mock_create_connector):
     mock_client = MagicMock()
@@ -1455,23 +1436,37 @@ class ClassedData(DummyData):
      "video:Clips"),
 ], ids=["generator-class", "command-class"])
 @patch('aperturedb.transformers.transformer.Transformer.get_utils')
-def test_media_property_index_uses_the_typed_class_on_1_0(
+def test_media_property_index_uses_the_typed_class(
         mock_get_utils, transformer, data, expected):
     mock_utils = mock_get_utils.return_value
-    mock_utils.client.hello_version = 2
-    mock_utils.get_indexed_props.return_value = []
+    mock_utils._has_index.return_value = False
     transformer(CommonProperties(data, adb_data_source="test_source"))
-    mock_utils.get_indexed_props.assert_called_with(expected)
+    mock_utils._has_index.assert_called_with(
+        "entity", expected, "adb_data_source", None, include_disabled=True)
     mock_utils.create_entity_index.assert_called_with(
         expected, "adb_data_source")
 
 
+@pytest.mark.parametrize("transformer, media", [(ImageProperties, "Image"), (VideoProperties, "Video")])
+@patch('aperturedb.transformers.transformer.Transformer.get_utils')
+def test_media_properties_keep_disabled_index(mock_get_utils, transformer, media):
+    from aperturedb.Utils import Utils
+
+    utils = mock_get_utils.return_value = Utils(MagicMock())
+    with patch.object(utils, "get_indexes", return_value=[{"disabled": True}]) as read, \
+            patch.object(utils, "execute") as execute:
+        data = [([{"Add" + media: {}}], [b"data"])]
+        transformer(ClassedData(data, "Assets"))
+        read.assert_called_once_with(
+            "entity", media.lower() + ":Assets", "adb_data_source", None)
+        execute.assert_not_called()
+
+
 @patch('aperturedb.transformers.image_properties.logger')
 @patch('aperturedb.transformers.transformer.Transformer.get_utils')
-def test_media_property_index_is_skipped_without_a_class_on_1_0(
+def test_media_property_index_is_skipped_without_a_class(
         mock_get_utils, mock_logger):
     mock_utils = mock_get_utils.return_value
-    mock_utils.client.hello_version = 2
     ImageProperties(DummyData([([{"AddImage": {}}], [b"image"])]))
     mock_utils.create_entity_index.assert_not_called()
     assert "No image class found" in mock_logger.warning.call_args[0][0]

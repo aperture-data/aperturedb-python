@@ -14,8 +14,9 @@ from aperturedb import Utils
 from aperturedb.Entities import Entities
 from aperturedb.Constraints import Constraints, predicate
 from aperturedb.CommonLibrary import execute_query
+from aperturedb.QueryError import QueryError
 from aperturedb.DescriptorEngines import descriptor_search
-from aperturedb.ServerCompatibility import descriptor_selector, OBJECT_TYPES
+from aperturedb.ServerCompatibility import descriptor_selector, is_legacy, OBJECT_TYPES
 from aperturedb.Query import QueryBuilder, ObjectType, class_entity
 from ipywidgets import widgets
 from IPython.display import display, HTML
@@ -276,11 +277,8 @@ class Images(Entities):
             query.append(QueryBuilder.find_command(
                 self.db_object, params=find_params))
 
-        _, res, imgs = execute_query(self.client, query, [])
-
-        if not self.client.last_query_ok():
-            print(self.client.get_last_response_str())
-            return
+        _, res, imgs = execute_query(
+            self.client, query, [], raise_on_error=True)
 
         for (idx, i) in zip(range(start, end), range(end - start)):
 
@@ -347,7 +345,7 @@ class Images(Entities):
                     ObjectType.POLYGON, params=find_poly_params)
             ]
             result, res, _ = execute_query(
-                client=self.client, query=query, blobs=[])
+                client=self.client, query=query, blobs=[], raise_on_error=True)
 
             if "entities" in res[1]["FindPolygon"]:
                 polys = res[1]["FindPolygon"]["entities"]
@@ -377,6 +375,8 @@ class Images(Entities):
                     "meta": meta
                 }
 
+        except QueryError:
+            raise
         except Exception as e:
             self.images_polygons[str(uniqueid)] = {
                 "bounds": [],
@@ -445,7 +445,7 @@ class Images(Entities):
             bounds = []
             FindCommand = "Find" + class_entity(self.db_object)
             result, res, images = execute_query(
-                client=self.client, query=query, blobs=[])
+                client=self.client, query=query, blobs=[], raise_on_error=True)
             if "entities" in res[1]["FindBoundingBox"]:
                 for bbox in res[1]["FindBoundingBox"]["entities"]:
                     coordinates = bbox["_coordinates"]
@@ -462,6 +462,8 @@ class Images(Entities):
                     meta.append(
                         res[0][FindCommand]["entities"][0])
                     bounds.append(box)
+        except QueryError:
+            raise
         except Exception as e:
             logger.warn(
                 f"Cannot retrieve bounding boxes for {self.get_object_name()}: {uniqueid}", exc_info=True)
@@ -595,7 +597,7 @@ class Images(Entities):
             self.client, query=[
                 QueryBuilder.find_command(
                     self.db_object, params=find_image_params)
-            ], blobs=[])
+            ], blobs=[], raise_on_error=True)
 
         entities = None
         try:
@@ -670,7 +672,7 @@ class Images(Entities):
                 "blobs": False,
             }
             find_descriptor_params = {
-                **descriptor_selector(self.client, set_name),
+                **descriptor_selector(set_name, legacy=is_legacy(self.client)),
                 "is_connected_to": {
                     "ref": 1,
                 },
@@ -683,7 +685,7 @@ class Images(Entities):
                                                        self.db_object, params=find_image_params),
                                                    QueryBuilder.find_command(
                                                        ObjectType.DESCRIPTOR, params=find_descriptor_params)
-                                               ], [])
+                                               ], [], raise_on_error=True)
 
             find_descriptor_params = {
                 "_ref": 1,
@@ -709,7 +711,7 @@ class Images(Entities):
                                                        ObjectType.DESCRIPTOR, params=find_descriptor_params),
                                                    QueryBuilder.find_command(
                                                        self.db_object, params=find_image_params)
-                                               ], blobs)
+                                               ], blobs, raise_on_error=True)
 
             try:
                 descriptors = response[0]["FindDescriptor"]["entities"]
@@ -994,13 +996,15 @@ class Images(Entities):
                 }
 
                 _, res, images = execute_query(self.client, [
-                    QueryBuilder.find_command(self.db_object, params=find_image_params)], [])
+                    QueryBuilder.find_command(self.db_object, params=find_image_params)], [], raise_on_error=True)
 
                 cmd, = res[0].keys()
                 return_dictionary[str(
                     uniqueid)] = res[0][cmd]["entities"][0]
-        except:
-            print("Cannot retrieved properties")
+        except QueryError:
+            raise
+        except Exception:
+            logger.exception("Cannot retrieve properties")
 
         return return_dictionary
 

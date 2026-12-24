@@ -1,4 +1,5 @@
 from enum import Enum
+from functools import partial
 import logging
 from typing import List, Optional
 import typer
@@ -8,7 +9,6 @@ import time
 from typing_extensions import Annotated
 
 from aperturedb.Query import ObjectType
-from aperturedb._query_wire import HELLO_VERSION
 from aperturedb.cli.console import console
 
 
@@ -49,16 +49,6 @@ def _debug_samples(data, sample_count, module_name):
                 f.write(blob)
 
 
-def _apply_pipeline(data, transformers: List[str], **kwargs):
-    pipeline = _create_pipeline(transformers)
-    console.log("Applying Pipeline: \r\n" +
-                "\r\n=>".join([f"{stage.__name__}[{kwargs}]" for stage in pipeline]))
-    for transformer in pipeline:
-        data = transformer(data, **kwargs)
-        data.sample_count = data.data.sample_count
-    return data
-
-
 def _create_pipeline(transformers: List[str]):
     from aperturedb.transformers.common_properties import CommonProperties
     from aperturedb.transformers.image_properties import ImageProperties
@@ -91,20 +81,28 @@ def _create_pipeline(transformers: List[str]):
     return pipeline
 
 
-def _process_data(data, sample_count, module_name, batchsize, num_workers, stats, debug):
+def _process_data(data, sample_count, module_name, batchsize, num_workers, stats, debug,
+                  transformers=None, source=None):
+    stages = [partial(stage, adb_data_source=source)
+              for stage in _create_pipeline(transformers)] if transformers else []
     if debug:
+        for stage in stages:
+            data = stage(data)
         _debug_samples(data, sample_count, module_name)
-    else:
-        from aperturedb.ParallelLoader import ParallelLoader
-        from aperturedb.CommonLibrary import create_connector
+        return data
 
-        client = create_connector()
+    from aperturedb.ParallelLoader import ParallelLoader
+    from aperturedb.CommonLibrary import create_connector
+
+    client = create_connector()
+    try:
+        # Let the loader select the server API before a transformer samples a row.
         loader = ParallelLoader(client)
-        loader.ingest(
-            data,
-            stats=stats,
-            batchsize=batchsize,
-            numthreads=num_workers)
+        loader.ingest(data, stats=stats, batchsize=batchsize,
+                      numthreads=num_workers, transformers=stages)
+        return getattr(loader, "generator", data)
+    finally:
+        client.close()
 
 
 @app.command()
@@ -144,15 +142,10 @@ def from_generator(filepath: Annotated[str, typer.Argument(
     data.sample_count = len(data) if sample_count == -1 else sample_count
     console.log(f"Data generator loaded in {time.time() - start} seconds")
 
-    if transformer or user_transformer:
-        transformer = transformer or []
-        user_transformer = user_transformer or []
-        all_transformers = transformer + user_transformer
-        data = _apply_pipeline(data, all_transformers,
-                               adb_data_source=f"{module_name}.{mclass.__name__}")
-
-    _process_data(
+    data = _process_data(
         data,
+        transformers=(transformer or []) + (user_transformer or []),
+        source=f"{module_name}.{mclass.__name__}",
         sample_count=sample_count,
         module_name=module_name,
         batchsize=batchsize,
@@ -218,22 +211,14 @@ def from_csv(filepath: Annotated[str, typer.Argument(
         IngestType.VIDEO: VideoDataCSV
     }
 
-    # Debug mode prints commands without connecting, so they are for
-    # ApertureDB 1.0. Ingestion uses the commands of the connected server.
     data = ingest_types[ingest_type](filepath, use_dask=use_dask,
                                      blobs_relative_to_csv=blobs_relative_to_csv,
-                                     class_name=class_name,
-                                     **({"hello_version": HELLO_VERSION} if debug else {}))
+                                     class_name=class_name)
     data.sample_count = len(data) if sample_count == -1 else sample_count
-    if transformer or user_transformer:
-        transformer = transformer or []
-        user_transformer = user_transformer or []
-        all_transformers = transformer + user_transformer
-        data = _apply_pipeline(data, all_transformers,
-                               adb_data_source=f"{ingest_type}.{os.path.basename(filepath)}")
-
     _process_data(
         data,
+        transformers=(transformer or []) + (user_transformer or []),
+        source=f"{ingest_type}.{os.path.basename(filepath)}",
         sample_count=sample_count,
         module_name=os.path.basename(filepath),
         batchsize=batchsize,
@@ -273,18 +258,7 @@ def from_croissant(
     from aperturedb.MLCroissant import MLCroissantRecordSet, persist_metadata
 
     croissant_dataset = mlc.Dataset(url)
-    if debug:
-        # Debug mode does not connect: print commands for ApertureDB 1.0.
-        generation_version = HELLO_VERSION
-    else:
-        from aperturedb.CommonLibrary import create_connector
-        client = create_connector()
-        try:
-            generation_version = client.hello_version
-        finally:
-            client.close()
-    metadata = persist_metadata(
-        croissant_dataset, url, hello_version=generation_version)
+    metadata = persist_metadata(croissant_dataset, url)
     _process_data(
         [metadata],
         sample_count=1,
@@ -303,8 +277,7 @@ def from_croissant(
             name=record_set.name or record_set.uuid,
             flatten_json=flatten_json,
             sample_count=sample_count,
-            uuid=record_set.uuid,
-            hello_version=generation_version
+            uuid=record_set.uuid
         )
         actual_sample_count = len(data)
         _process_data(
@@ -345,13 +318,11 @@ def generate_embedding_csv_from_image_csv(
     from aperturedb.ImageDataCSV import ImageDataCSV
     import numpy as np
 
-    # Generation does not connect to a server. The CSVs are for ApertureDB 1.0.
     if not class_name:
         raise ValueError("CSV generation requires --class-name")
     if not transformer and not user_transformer:
         raise ValueError("An embedding transformer is required")
-    data = ImageDataCSV(input_file, class_name=class_name,
-                        hello_version=HELLO_VERSION)
+    data = ImageDataCSV(input_file, class_name=class_name)
     data.sample_count = len(data) if sample_count == -1 else sample_count
     if transformer or user_transformer:
         transformer = transformer or []
@@ -369,7 +340,6 @@ def generate_embedding_csv_from_image_csv(
             data = stage(data, search_set_name=set_name,
                          adb_data_source=os.path.basename(input_file))
             data.sample_count = previous.sample_count
-            data.hello_version = HELLO_VERSION
             if hasattr(data, "_descriptorset_initialized"):
                 data._descriptorset_initialized = True
     filename = f"{os.path.basename(input_file)}_{all_transformers[-1]}"

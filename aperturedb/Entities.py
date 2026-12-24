@@ -71,9 +71,7 @@ class Entities(Subscriptable):
             custom_entities=spec.command_properties(prop="registry_type"))
         cls.client = client
         logger.debug(f"query={query}")
-        res, r, b = execute_query(client, query, blobs_in)
-        if res > 0:
-            logger.warning(f"resp={r}")
+        res, r, b = execute_query(client, query, blobs_in, raise_on_error=True)
         results = []
         for wc, req, blobs, resp in zip(
                 spec.command_properties(prop="registry_type"),
@@ -193,7 +191,8 @@ class Entities(Subscriptable):
                     }
                 }
             ]
-            res, r, b = execute_query(self.client, query, [])
+            res, r, b = execute_query(
+                self.client, query, [], raise_on_error=True)
 
     def get_connected_entities(self,  etype: Union[ObjectType, str], constraints: Constraints = None) -> List[Entities]:
         """
@@ -230,7 +229,8 @@ class Entities(Subscriptable):
                 QueryBuilder.find_command(
                     oclass=entity_class, params=params_dst)
             ]
-            res, r, b = execute_query(self.client, query, [])
+            res, r, b = execute_query(
+                self.client, query, [], raise_on_error=True)
             cl = Entities
             if entity_class in self.known_entities:
                 cl = self.known_entities[entity_class]
@@ -263,7 +263,7 @@ class Entities(Subscriptable):
         query = [
             QueryBuilder.find_command(self.db_object, params=cmd_params)
         ]
-        res, r, b = execute_query(self.client, query, [])
+        res, r, b = execute_query(self.client, query, [], raise_on_error=True)
         return b[0]
 
 

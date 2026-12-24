@@ -1,4 +1,4 @@
-"""Offline CLI query/CSV generation must use the selected server API."""
+"""Offline CLI query and CSV generation for the ApertureDB 1.0 API."""
 import copy
 import csv
 import os
@@ -8,46 +8,28 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from aperturedb.cli import ingest
 from aperturedb.ConnectionDataCSV import ConnectionDataCSV
 
 
 class CliGeneratedQueries(unittest.TestCase):
-    def test_croissant_uses_the_server_hello_and_debug_targets_1_0(self):
+    def test_croissant_generation_does_not_open_a_connection(self):
         record = SimpleNamespace(name="Records", uuid="records")
         dataset = SimpleNamespace(metadata=SimpleNamespace(record_sets=[record]),
                                   records=lambda **kw: iter([{"id": 1}]))
-        # Debug mode never connects, so it prints ApertureDB 1.0 commands.
-        for debug, version in [(False, 1), (False, 2), (True, 2)]:
-            with self.subTest(debug=debug, version=version):
-                persist = Mock(return_value=([], []))
-                records = Mock(return_value=[([], [])])
-                client = SimpleNamespace(hello_version=version, close=Mock())
-                modules = {"mlcroissant": SimpleNamespace(Dataset=lambda _: dataset),
-                           "aperturedb.MLCroissant": SimpleNamespace(
-                               persist_metadata=persist, MLCroissantRecordSet=records)}
-                with patch.dict(sys.modules, modules), patch.object(ingest, "_process_data"), \
-                        patch("aperturedb.CommonLibrary.create_connector", return_value=client) as create:
-                    ingest.from_croissant("test://dataset", debug=debug)
-                self.assertEqual(
-                    persist.call_args.kwargs["hello_version"], version)
-                self.assertEqual(
-                    records.call_args.kwargs["hello_version"], version)
-                self.assertEqual(create.call_count, 0 if debug else 1)
-                self.assertEqual(client.close.call_count, 0 if debug else 1)
-
-    def test_csv_debug_targets_1_0_and_ingestion_uses_the_server_hello(self):
-        for debug in (False, True):
-            with self.subTest(debug=debug):
-                loader = MagicMock()
-                with patch("aperturedb.ImageDataCSV.ImageDataCSV", loader), \
-                        patch.object(ingest, "_process_data"):
-                    ingest.from_csv(
-                        "images.csv", class_name="Photos", debug=debug)
-                self.assertEqual(loader.call_args.kwargs.get("hello_version"),
-                                 2 if debug else None)
+        persist = Mock(return_value=([], []))
+        records = Mock(return_value=[([], [])])
+        modules = {"mlcroissant": SimpleNamespace(Dataset=lambda _: dataset),
+                   "aperturedb.MLCroissant": SimpleNamespace(
+                       persist_metadata=persist, MLCroissantRecordSet=records)}
+        with patch.dict(sys.modules, modules), patch.object(ingest, "_process_data"), \
+                patch("aperturedb.CommonLibrary.create_connector",
+                      side_effect=AssertionError("Generation opened a DB")):
+            ingest.from_croissant("test://dataset", debug=False)
+        persist.assert_called_once_with(dataset, "test://dataset")
+        self.assertEqual(records.call_args.kwargs["uuid"], "records")
 
     def test_offline_embedding_csvs_emit_loadable_typed_endpoints_without_a_database(self):
         import numpy as np
@@ -99,8 +81,7 @@ class CliGeneratedQueries(unittest.TestCase):
                     "ConnectionClass", "image:Photos@adb_image_sha256", "descriptor:Vectors@id"])
                 values = np.load(root / "images.csv_fake_embedding.npy")
                 np.testing.assert_array_equal(values, [[1., 2.]])
-                commands, _ = ConnectionDataCSV(
-                    str(csv_path), hello_version=2)[0]
+                commands, _ = ConnectionDataCSV(str(csv_path))[0]
                 self.assertEqual(
                     commands[0]["FindImage"]["with_class"], "Photos")
                 self.assertEqual(

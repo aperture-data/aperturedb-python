@@ -54,9 +54,12 @@ class EntityDataCSV(CSVParser.CSVParser):
         self.command = "AddEntity"
 
     def get_indices(self):
+        classes = self.df[ENTITY_CLASS].unique()
+        if self.use_dask:
+            classes = classes.compute()
         return {
             "entity": {
-                cls: self.get_indexed_properties() for cls in self.df[ENTITY_CLASS].unique()
+                cls: self.get_indexed_properties() for cls in classes
             }
         }
 

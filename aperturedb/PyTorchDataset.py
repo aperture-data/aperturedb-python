@@ -46,9 +46,9 @@ class ApertureDBDataset(data.Dataset):
         }
 
         if self.command_idx is not None:
-            if not (0 <= self.command_idx < len(query)):
+            if type(self.command_idx) is not int or not 0 <= self.command_idx < len(query):
                 raise ValueError(
-                    f"command_idx {self.command_idx} is out of range.")
+                    f"command_idx must be a zero-based integer below {len(query)}.")
             self.command_name = list(query[self.command_idx].keys())[0]
             if self.command_name not in allowed_find_commands:
                 raise ValueError(
@@ -85,22 +85,15 @@ class ApertureDBDataset(data.Dataset):
             if name in allowed_find_commands and i != self.command_idx:
                 self.query[i][name]["blobs"] = False
 
-        self._paging = DatasetPaging(self.client, self.query, self.command_idx,
+        self._paging = DatasetPaging(self.query, self.command_idx,
                                      self.command_name, self.batch_size)
         self.query[self.command_idx][self.command_name]["blobs"] = False
 
         try:
             _, r, b = execute_query(
-                client=self.client, query=self._paging.count_query(), blobs=[])
+                client=self.client, query=self._paging.count_query(), blobs=[], raise_on_error=True)
             resp = r[self.command_idx][self.command_name]
-            if resp.get("status", 0) != 0:
-                raise Exception(
-                    f"Query Error: {resp.get('status')} {resp.get('info', '')}")
             self.total_elements = self._paging.total(resp)
-        except:
-            logger.error(
-                f"Query error: {self.query} {self.client.get_last_response_str()}")
-            raise
         finally:
             self.query[self.command_idx][self.command_name]["blobs"] = True
 
@@ -157,41 +150,31 @@ class ApertureDBDataset(data.Dataset):
 
         self._paging.page(batch_idx, self.total_elements)
 
-        try:
+        # Forked data-loader workers acquire their own connection before
+        # sending bytes. A failed query is never automatically replayed.
+        self._ensure_process_client()
+        _, r, b = execute_query(
+            query=self.query, blobs=[], client=self.client, raise_on_error=True)
 
-            # Forked data-loader workers acquire their own connection before
-            # sending bytes. A failed query is never automatically replayed.
-            self._ensure_process_client()
-            _, r, b = execute_query(
-                query=self.query, blobs=[], client=self.client)
+        if len(b) == 0:
+            logger.error(f"index: {index}")
+            raise Exception("No results returned from ApertureDB")
 
-            resp = r[self.command_idx][self.command_name]
-            if resp.get("status", 0) != 0:
-                raise Exception(
-                    f"Query Error: {resp.get('status')} {resp.get('info', '')}")
+        self.batch_blobs = b
+        self.batch_start = self.batch_size * batch_idx
+        self.batch_end = self.batch_start + len(b)
 
-            if len(b) == 0:
-                logger.error(f"index: {index}")
-                raise Exception("No results returned from ApertureDB")
-
-            self.batch_blobs = b
-            self.batch_start = self.batch_size * batch_idx
-            self.batch_end = self.batch_start + len(b)
-
-            if self.label_prop:
-                entities = r[self.command_idx][self.command_name]["entities"]
-                try:
-                    self.batch_labels = [l[self.label_prop] for l in entities]
-                except KeyError:
-                    prop = self.label_prop
-                    msg = (
-                        f"Property '{prop}' not found in some entities. "
-                        "Ensure all entities have this property."
-                    )
-                    logger.error(msg)
-                    raise
-            else:
-                self.batch_labels = ["none" for l in range(len(b))]
-        except:
-            logger.error(f"Query error: {self.client.get_last_response_str()}")
-            raise
+        if self.label_prop:
+            entities = r[self.command_idx][self.command_name]["entities"]
+            try:
+                self.batch_labels = [l[self.label_prop] for l in entities]
+            except KeyError:
+                prop = self.label_prop
+                msg = (
+                    f"Property '{prop}' not found in some entities. "
+                    "Ensure all entities have this property."
+                )
+                logger.error(msg)
+                raise
+        else:
+            self.batch_labels = ["none" for l in range(len(b))]

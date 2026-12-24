@@ -13,8 +13,7 @@ class RejectedSessionLoader(ParallelLoader):
         super().__init__(client, dry_run=dry_run)
         # Each worker encounters a rejected session before its first write.
         self.client.shared_data.session = replace(
-            self.client.shared_data.session,
-            session_token="rejected-session", refresh_token="rejected-refresh")
+            self.client.shared_data.session, session_token="rejected-session")
 
 
 @pytest.mark.dask
@@ -23,8 +22,19 @@ def test_process_workers_reauthenticate(db, tmp_path):
     count = 1000
     filename.write_text("EntityClass,id\n" + "".join(
         f"DaskSessionRecovery,{i}\n" for i in range(count)))
-    data = EntityDataCSV(str(filename), use_dask=True)
+    data = EntityDataCSV(str(filename), use_dask=True,
+                         strict_response_validation=True)
     data.df = data.df.repartition(npartitions=2).reset_index(drop=True)
+    # The two partitions restart their pandas row numbers. Callbacks should
+    # still identify the original CSV rows, including across batch boundaries.
+
+    def record(commands, inputs, responses, outputs, input_index):
+        assert commands[0]["AddEntity"]["properties"]["id"] == input_index
+        assert responses[0]["AddEntity"]["status"] == 0
+        if input_index % 100 == 0:
+            (tmp_path / str(input_index)).touch(exist_ok=False)
+
+    data.response_handler = record
     original_session = db.shared_data.session
     loader = RejectedSessionLoader(db)
     # The loader also rejects the parent's token; restore it to check that the
@@ -34,6 +44,7 @@ def test_process_workers_reauthenticate(db, tmp_path):
         loader.ingest(data, batchsize=100, numthreads=2, stats=False)
         assert loader.error_counter == 0
         assert loader.get_succeeded_commands() == count
+        assert all((tmp_path / str(i)).exists() for i in range(0, count, 100))
         assert db.shared_data.session is original_session
         response, _ = db.query([{"FindEntity": {
             "with_class": "DaskSessionRecovery", "results": {"count": True}}}])

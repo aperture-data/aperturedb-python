@@ -24,7 +24,8 @@ class ImageProperties(Transformer):
             if selector is None:
                 logger.warning(
                     "No image class found; adb_data_source is not indexed")
-            elif "adb_data_source" not in utils.get_indexed_props(selector):
+            elif not utils._has_index("entity", selector, "adb_data_source", None,
+                                      include_disabled=True):
                 utils.create_entity_index(selector, "adb_data_source")
         except Exception:
             logger.exception(

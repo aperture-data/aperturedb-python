@@ -1,5 +1,7 @@
+from aperturedb.types import QueryResults
 import pytest
 from aperturedb.Connector import Connector
+from aperturedb.QueryError import QueryError
 from aperturedb.ConnectorRest import ConnectorRest
 from aperturedb.ParallelLoader import ParallelLoader
 import dbinfo
@@ -15,19 +17,19 @@ class TestBadResponses():
         count = 0
         original_q = db._query
 
-        def test_response_half_exist(a: Connector, query, blobs=None, try_resume=True):
+        def test_response_half_exist(a: Connector, query, blobs=None):
             nonlocal count
             if "AddImage" not in query[0]:
                 count += 1
-                resp = original_q(query, blobs, try_resume=try_resume)
+                resp = original_q(query, blobs)
                 return resp
             response = []
             for i in range(len(query)):
-                result = {"info": "Object Exists!",
+                result = {"info": "A matching object already exists.",
                           "status": 2} if i % 2 == 0 else {"status": 0}
                 response.append({"AddImage": result})
 
-            return (response, [])
+            return QueryResults(response, {"version": 3, "status": 200, "outcome": "applied"}), []
         monkeypatch.setattr(Connector, "_query", test_response_half_exist)
         monkeypatch.setattr(ParallelLoader, "get_existing_indices", lambda x: {
                             "entity": {"_Image": {"id"}}})
@@ -41,20 +43,18 @@ class TestBadResponses():
         count = 0
         original_q = db._query
 
-        def test_response_half_non_unique(a: Connector, query, blobs=None, try_resume=True):
+        def test_response_half_non_unique(a: Connector, query, blobs=None):
             nonlocal count
             if "AddImage" not in query[0]:
                 count += 1
-                resp = original_q(query, blobs, try_resume=try_resume)
+                resp = original_q(query, blobs)
                 return resp
-            response = None
-            for i in range(len(query)):
-                result = {
-                    'info': 'JSON Command 1: expecting 1 but got 2', 'status': 3}
-                response = result
-                break
+            results = [{"AddImage": None} for _ in query]
+            results[0]["AddImage"] = {
+                "info": "Expected one match, found two.", "status": 3}
+            return QueryResults(results, {"version": 3, "status": 409, "outcome": "rolled_back",
+                                          "code": "unexpected_count"}), []
 
-            return (response, [])
         monkeypatch.setattr(Connector, "_query", test_response_half_non_unique)
         monkeypatch.setattr(ConnectorRest, "_query",
                             test_response_half_non_unique)
@@ -65,7 +65,7 @@ class TestBadResponses():
             in_csv_file="./input/images.adb.csv",
             expected_error_count=len(input_data)
         )
-        assert loader.error_counter == 0, (
+        assert loader.error_counter == len(loader.get_times()) > 0, (
             f"Error counter: {loader.error_counter=}"
         )
         assert loader.get_succeeded_queries(
@@ -75,14 +75,16 @@ class TestBadResponses():
 
     def test_AuthFailure(self, monkeypatch):
 
-        def failed_auth_query(conn_obj, ignored_query, blobs=None, try_resume=True):
+        def failed_auth_query(conn_obj, ignored_query, blobs=None):
             # generate a response from the server which is not the expected Auth result.
             # _query returns the server response json and an array of blobs.
-            return ({"info": "Internal Server Error 42", "status": -1, "ignored": ignored_query}, [])
+            return QueryResults([{"Authenticate": {"info": "Login failed.", "status": -1}}],
+                                {"version": 3, "status": 401, "outcome": "rejected",
+                                 "code": "unauthenticated"}), []
 
         monkeypatch.setattr(Connector, "_query", failed_auth_query)
 
-        with pytest.raises(Exception) as conn_exception:
+        with pytest.raises(QueryError) as conn_exception:
             db = Connector(
                 host = dbinfo.DB_TCP_HOST,
                 port = dbinfo.DB_TCP_PORT,
@@ -97,4 +99,4 @@ class TestBadResponses():
                 }
             }])
 
-        assert "Unexpected response" in str(conn_exception.value)
+        assert conn_exception.value.info == "Login failed."

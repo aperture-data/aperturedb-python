@@ -1,4 +1,4 @@
-"""Signed-token login against ApertureDB 1.0 (hello v2), without a database."""
+"""Signed-token login and renewal, without a database."""
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -6,25 +6,45 @@ from threading import Barrier
 import pytest
 
 from aperturedb.Configuration import Configuration
-from aperturedb.Connector import Connector, UnauthenticatedException
+from aperturedb.CommonLibrary import execute_query
+from aperturedb.Connector import Connector
 from aperturedb.ConnectorRest import ConnectorRest
-from aperturedb._query_wire import (
-    HELLO_VERSION, LEGACY_HELLO_VERSION, buffered_response)
+from aperturedb.QueryError import QueryError
+from aperturedb.types import QueryResults
+
+
+OK = {"version": 3, "status": 200, "outcome": "applied"}
+REJECTED = QueryResults([], {"version": 3, "status": 401, "outcome": "rejected",
+                             "code": "unauthenticated"})
+EXPIRED = QueryResults([], {**REJECTED.header, "code": "token_expired"})
+
+
+def login_failure(message):
+    return QueryResults([{"Authenticate": {"status": -1, "info": message}}], REJECTED.header)
 
 
 QUERY = [{"FindEntity": {"results": {"count": True}}}]
-SUCCESS = [{"FindEntity": {"status": 0, "count": 0}}]
-EXPIRED = {"status": -1, "code": "token_expired", "info": "Token expired"}
-REJECTED = {"status": -1, "code": "unauthenticated", "info": "Bad signature"}
+SUCCESS = QueryResults([{"FindEntity": {"status": 0, "count": 0}}], OK)
 
 
-def negotiated(monkeypatch, version):
-    """Make every connector, clones included, report this hello version."""
+def connected_clients(monkeypatch):
+    """Make every connector, clones included, appear connected."""
 
     def connected(self, details=None):
         self.connected = True
-        self._hello_version = version
     monkeypatch.setattr(Connector, "_ensure_connection", connected)
+
+
+class Reply:
+    """A complete streamed response without output blobs."""
+
+    def __init__(self, json):
+        self.json = json
+        self.blobs = iter(())
+        self.complete = True
+
+    def close(self):
+        pass
 
 
 class FakeServer:
@@ -45,17 +65,15 @@ class FakeServer:
         if command == "Authenticate":
             self.logins.append(q[0][command])
             token = f"adbs_{len(self.logins)}"
-            return [{command: {"status": 0, "token": token}}]
+            return QueryResults([{command: {"status": 0, "token": token}}], OK)
         return self.replies.pop(0) if self.replies else SUCCESS
 
     def bind(self, monkeypatch, client):
-        def query(q, blobs=None, try_resume=True):
-            if "Authenticate" in q[0]:
-                assert not try_resume
+        def query(q, blobs=None):
             return self.answer(client, q), []
 
         def stream(q, blobs=None):
-            return buffered_response(self.answer(client, q), [], lambda _: None)
+            return Reply(self.answer(client, q))
 
         monkeypatch.setattr(client, "_query", query)
         monkeypatch.setattr(client, "_open_query_stream", stream)
@@ -73,11 +91,10 @@ def run(client, mode):
 
 @pytest.fixture(params=[Connector, ConnectorRest], ids=["TCP", "REST"])
 def make(request, monkeypatch):
-    negotiated(monkeypatch, HELLO_VERSION)
+    connected_clients(monkeypatch)
     clients = []
 
     def make(**options):
-        options.setdefault("use_ssl", False)
         client = request.param(**options)
         clients.append(client)
         return client
@@ -97,7 +114,7 @@ def test_password_login_requests_lifetime_and_sends_signed_token(
         {"username": "alice", "password": "secret", "token_lifetime": 3600}]
     assert server.calls == [("Authenticate", None), ("FindEntity", "adbs_1")]
     session = client.shared_data.session
-    assert session.signed and session.session_token_ttl == 3600
+    assert session.session_token_ttl == 3600
 
 
 def test_token_without_lifetime_is_never_renewed_by_age(make, monkeypatch):
@@ -158,7 +175,7 @@ def test_failed_login_after_expiry_clears_the_token(make, monkeypatch):
     def answer(c, q):
         if "Authenticate" in q[0] and server.logins:
             server.calls.append(("Authenticate", None))
-            return [{"Authenticate": {"status": -1, "info": "Password changed"}}]
+            return login_failure("Password changed")
         return original(c, q)
 
     server.answer = answer
@@ -169,18 +186,31 @@ def test_failed_login_after_expiry_clears_the_token(make, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["query", "stream"])
-@pytest.mark.parametrize("rejection, message", [
-    (EXPIRED, "configured token has expired"),
-    (REJECTED, "rejected the configured token: Bad signature"),
-], ids=["expired", "unauthenticated"])
+@pytest.mark.parametrize("rejection", [EXPIRED, REJECTED],
+                         ids=["expired", "unauthenticated"])
 def test_configured_token_is_sent_directly_and_never_renewed(
-        make, monkeypatch, mode, rejection, message):
+        make, monkeypatch, mode, rejection):
     client = make(token="adbs_configured")
     server = FakeServer(monkeypatch, client, replies=[SUCCESS, rejection])
     assert run(client, mode) == (SUCCESS, [])
-    with pytest.raises(UnauthenticatedException, match=message):
+    with pytest.raises(QueryError) as caught:
         run(client, mode)
+    assert caught.value.code == rejection.header["code"]
+    assert caught.value.command_index is None
     assert server.calls == [("FindEntity", "adbs_configured")] * 2
+
+
+def test_configured_token_rejection_reaches_error_handler(make, monkeypatch):
+    client = make(token="adbs_configured")
+    server = FakeServer(monkeypatch, client, replies=[EXPIRED])
+    errors = []
+    with pytest.raises(QueryError) as caught:
+        execute_query(client, QUERY, error_handler=errors.append)
+    assert errors == [caught.value]
+    assert caught.value.code == "token_expired"
+    assert caught.value.query_status == 401
+    assert caught.value.query == QUERY
+    assert server.commands() == ["FindEntity"]
 
 
 @pytest.mark.parametrize("mode", ["query", "stream"])
@@ -196,42 +226,10 @@ def test_personal_token_is_exchanged_and_can_renew(make, monkeypatch, mode):
     assert client.shared_data.session.session_token_ttl == 60
 
 
-def test_earlier_v2_session_response_can_refresh(make, monkeypatch):
-    client = make(token="adbp_personal")
-    calls = []
-
-    def answer(q, blobs=None, try_resume=True):
-        command = next(iter(q[0]))
-        calls.append(command)
-        if command == "FindEntity":
-            return (REJECTED if len(calls) == 2 else SUCCESS), []
-        if command == "Authenticate":
-            assert q[0][command] == {"token": "adbp_personal"}
-        else:
-            assert q[0][command] == {"refresh_token": "refresh"}
-        return [{command: {"status": 0, "session_token": "session",
-                           "refresh_token": "refresh", "session_token_expires_in": 60,
-                           "refresh_token_expires_in": 600}}], []
-
-    monkeypatch.setattr(client, "_query", answer)
-    assert client.query(QUERY) == (SUCCESS, [])
-    assert calls == ["Authenticate", "FindEntity",
-                     "RefreshToken", "FindEntity"]
-
-
 def test_configured_token_rejects_token_lifetime(make, monkeypatch):
     client = make(token="adbs_configured", token_lifetime=3600)
     server = FakeServer(monkeypatch, client)
     with pytest.raises(ValueError, match="configured signed token keeps the lifetime"):
-        client.query(QUERY)
-    assert server.calls == []
-
-
-def test_server_0_20_rejects_token_lifetime(make, monkeypatch):
-    negotiated(monkeypatch, LEGACY_HELLO_VERSION)
-    client = make(user="alice", password="secret", token_lifetime=3600)
-    server = FakeServer(monkeypatch, client)
-    with pytest.raises(ValueError, match="requires ApertureDB 1.0.0"):
         client.query(QUERY)
     assert server.calls == []
 
@@ -249,8 +247,8 @@ def test_invalid_token_lifetime_is_rejected_before_login(
 def test_login_without_a_token_in_the_reply_fails(make, monkeypatch):
     client = make(user="alice", password="secret")
 
-    def query(q, blobs=None, try_resume=True):
-        return [{"Authenticate": {"status": 0}}], []
+    def query(q, blobs=None):
+        return QueryResults([{"Authenticate": {"status": 0}}], OK), []
 
     monkeypatch.setattr(client, "_query", query)
     with pytest.raises(Exception, match="Unexpected response"):

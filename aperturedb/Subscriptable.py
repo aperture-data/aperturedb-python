@@ -1,54 +1,54 @@
-class Wrapper():
-    """
-    This is needed because slicing in Subscriptable returns a list.
-    The response handler also needs to be accounted for as
-    that will be a part of generator.
-    """
+from copy import copy
 
-    def __init__(self, list, response_handler, strict_response_validation, blobs_relative_to_csv,
-                 source=None, indices=None):
-        self.list = list
-        self.response_handler = response_handler
-        self.strict_response_validation = strict_response_validation
-        self.blobs_relative_to_csv = blobs_relative_to_csv
+
+def _for_client(generator, client):
+    """Select server-specific SDK generators before sampling or creating indexes."""
+    if isinstance(generator, (Subscriptable, Wrapper)):
+        return generator._for_client(client)
+    return generator
+
+
+class Wrapper:
+    """Materialized slice with the originating generator's callback positions."""
+
+    def __init__(self, source, selection):
+        self._positions = range(len(source))[selection]
+        self.list = source._getitems(self._positions)
+        self.response_handler = getattr(source, "response_handler", None)
+        self.strict_response_validation = getattr(
+            source, "strict_response_validation", False)
+        self.blobs_relative_to_csv = getattr(
+            source, "blobs_relative_to_csv", False)
+        self.error_handler = getattr(source, "error_handler", None)
         self._source = source
-        self._indices = indices
-        self.hello_version = getattr(source, "hello_version", 1)
+        # A transformer may already be operating on a source slice.
+        indices = getattr(source, "_input_indices", None)
+        self._input_indices = self._positions if indices is None else indices[selection]
+
+    def _for_client(self, client):
+        source = _for_client(self._source, client)
+        if source is self._source:
+            return self
+        # Materialized SDK rows must be generated in the selected command format.
+        result = copy(self)
+        result._source = source
+        result.list = source._getitems(self._positions)
+        return result
 
     def __len__(self):
         return len(self.list)
 
     def __getitem__(self, i):
-        if isinstance(i, slice) and self._source is not None:
-            return Wrapper(self.list[i], self.response_handler, self.strict_response_validation,
-                           self.blobs_relative_to_csv, self._source, self._indices[i])
+        if isinstance(i, slice):
+            result = copy(self)
+            result.list = self.list[i]
+            result._positions = self._positions[i]
+            result._input_indices = self._input_indices[i]
+            return result
         return self.list[i]
 
-    def set_hello_version(self, version):
-        if self._source is None or version == self.hello_version:
-            return
-        current = self._source
-        bound = False
-        seen = set()
-        while id(current) not in seen:
-            seen.add(id(current))
-            if hasattr(current, "set_hello_version"):
-                current.set_hello_version(version)
-                bound = True
-                break
-            if "data" not in getattr(current, "__dict__", {}):
-                break
-            current.hello_version = version
-            current = current.data
-        if bound:
-            # A slice may have been sampled before connecting. Regenerate SDK
-            # commands after binding, rather than rewriting user JSON queries.
-            self.list = [self._source.getitem(index)
-                         for index in self._indices]
-            self.hello_version = version
-
     def get_indices(self):
-        if self.hello_version >= 2 and hasattr(self._source, "get_indices"):
+        if len(self) and hasattr(self._source, "get_indices"):
             return self._source.get_indices()
         return {}
 
@@ -58,30 +58,27 @@ class Subscriptable():
     The base class to use for Data/Generators and such collection types.
     """
 
+    # SDK command generators opt in with False for offline 1.0 generation.
+    _legacy = None
+
+    def _for_client(self, client):
+        if self._legacy is None:
+            return self
+        from aperturedb.ServerCompatibility import is_legacy
+        legacy = is_legacy(client)
+        if legacy == self._legacy:
+            return self
+        result = copy(self)
+        result._legacy = legacy
+        return result
+
     def __getitem__(self, subscript):
         if isinstance(subscript, slice):
-            start = subscript.start if subscript.start else 0
-            start = len(self) + start if start < 0 else start
-            stop = subscript.stop if subscript.stop else len(self)
-            step = subscript.step if subscript.step else 1
-            indices = range(start, stop, step)
-            wrapper = Wrapper(
-                self._getitems(indices),
-                self.response_handler if hasattr(
-                    self, "response_handler") else None,
-                self.strict_response_validation if hasattr(
-                    self, "strict_response_validation") else None,
-                self.blobs_relative_to_csv if hasattr(
-                    self, "blobs_relative_to_csv") else False,
-                source=self, indices=list(indices)
-            )
-            return wrapper
+            return Wrapper(self, subscript)
 
-        else:
-            if subscript < len(self):
-                return self.getitem(subscript)
-            else:
-                raise StopIteration()
+        if subscript < len(self):
+            return self.getitem(subscript)
+        raise StopIteration()
 
     def getitem(self, subscript):
         raise Exception("To be implemented in subclass")

@@ -22,8 +22,6 @@ class SparseAddingDataCSV(CSVParser.CSVParser):
         self.entity = entity_class
         self.keys_set = False
         super().__init__(filename, **kwargs)
-        self.blobs_per_query = [0, 1]
-        self.commands_per_query = [1, 1]
         self._setupkeys()
 
     def _setupkeys(self):

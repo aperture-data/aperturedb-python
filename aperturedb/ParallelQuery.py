@@ -1,19 +1,27 @@
 from __future__ import annotations
+from functools import partial
 from typing import List, Tuple
 from aperturedb import Parallelizer
 import numpy as np
 import logging
 import inspect
 import threading
+import time
 
 
 from aperturedb.DaskManager import DaskManager
 from aperturedb.Connector import Connector
-from aperturedb.types import Commands, Blobs, CommandResponses
-from aperturedb.CommonLibrary import execute_query
-from aperturedb.ServerCompatibility import hello_version
+from aperturedb.types import Commands, Blobs
+from aperturedb.QueryError import QueryError, QueryInput
+from aperturedb.Subscriptable import Wrapper, _for_client
+from aperturedb.CommonLibrary import QueryBatch, execute_query, invoke_callback
 
 logger = logging.getLogger(__name__)
+
+_SIMPLE_REFS = {"image_ref", "video_ref", "bounding_box_ref", "polygon_ref",
+                "clip_ref", "frame_ref", "roi_1", "roi_2", "src", "dst", "ref"}
+_REFERENCE_FIELDS = _SIMPLE_REFS | {
+    "_ref", "is_connected_to", "is_endpoint_of", "connect"}
 
 
 class ParallelQuery(Parallelizer.Parallelizer):
@@ -27,7 +35,7 @@ class ParallelQuery(Parallelizer.Parallelizer):
 
     By using `ParallelQuery`, users can fully utilize their CPU cores and
     network bandwidth to communicate with ApertureDB in parallel.
-    For information on JSON queries and batching, see the [ApertureDB JSON API documentation](/query_language/Overview/API%20Description).
+    For information on JSON queries and batching, see the [ApertureDB JSON API documentation](/query-reference/requests/request-format).
 
     Args:
         client (Connector): The database connector.
@@ -36,6 +44,7 @@ class ParallelQuery(Parallelizer.Parallelizer):
 
     # 0 is success, 2 is object exists
     success_statuses = [0, 2]
+    _supports_retries = True
 
     @classmethod
     def setSuccessStatus(cls, statuses: list[int]):
@@ -47,201 +56,140 @@ class ParallelQuery(Parallelizer.Parallelizer):
 
     def __init__(self, client: Connector, dry_run: bool = False):
         super().__init__()
-        test_string = f"Connection test successful with {client.config}"
-        try:
-            _, _ = client.query([{"GetSchema": {}}], [])
-            logger.info(test_string)
-        except Exception as e:
-            logger.error(test_string.replace("successful", "failed"))
-            raise
-
+        # Probing connectivity must not require permission to read objects.
+        execute_query(client, [{"GetStatus": {}}], raise_on_error=True)
         self.client = client.clone()
 
         self.dry_run = dry_run
 
         self.type = "query"
 
-        self.responses = []
-
-        self.commands_per_query = 1
-        self.blobs_per_query = 0
+        self.input_offset = 0
+        self.retry_failed_batches = False
         self.daskManager = None
         self.batch_command = execute_query
         self.error_counter_lock = threading.Lock()
 
-    def generate_batch(self, data: List[Tuple[Commands, Blobs]]) -> Tuple[Commands, Blobs]:
-        """
-        Here we flatten the individual queries to run them as
-        a single query in a batch
-        We also update the _ref values and connections refs.
+    @staticmethod
+    def generate_batch(batch: QueryBatch) -> Tuple[Commands, Blobs]:
+        """Bind references within each input, preserving the source objects."""
+        def invalid(info):
+            return QueryError({"info": info},
+                              item=item, input_command_index=local, set_index=batch.set_index)
 
-        Args:
-            data (list[tuple[Query, Blobs]]): The data to be batched.  Each tuple contains a list of commands and a list of blobs.
+        def resolve(ref):
+            if type(ref) not in (str, int) or ref not in refs:
+                raise invalid(
+                    "Use a reference declared earlier in the same input.")
+            return refs[ref]
 
-        Returns:
-            commands (Commands): The batched commands.
-            blobs (Blobs): The batched blobs.
-        """
-        def update_refs(batched_commands):
-            updates = {}
+        def remap_condition(condition):
+            if isinstance(condition, (list, tuple)):
+                return [remap_condition(child) for child in condition]
+            if not isinstance(condition, dict):
+                return condition
+            mapped = condition.copy()
+            if "ref" in mapped:
+                mapped["ref"] = resolve(mapped["ref"])
+            for key in ("any", "all"):
+                if key in mapped:
+                    mapped[key] = remap_condition(mapped[key])
+            return mapped
 
-            def update_condition(condition):
-                if "ref" in condition:
-                    condition["ref"] = updates[condition["ref"]]
-                for operation in ("any", "all"):
-                    for child in condition.get(operation, []):
-                        update_condition(child)
+        commands, blobs = [], []
+        for item in batch.inputs:
+            item.validate(batch.set_index)
+            refs = {}
+            for local, command in enumerate(item.query):
+                name, body = next(iter(command.items()))
+                if not _REFERENCE_FIELDS.intersection(body):
+                    commands.append(command)
+                    continue
+                values = body.copy()
+                for key in _SIMPLE_REFS.intersection(body):
+                    values[key] = resolve(body[key])
+                for key in ("is_connected_to", "is_endpoint_of", "connect"):
+                    if key in body:
+                        values[key] = remap_condition(body[key])
+                if "_ref" in body:
+                    ref = body["_ref"]
+                    if type(ref) not in (str, int) or ref in refs:
+                        raise invalid(
+                            "Give each reference a distinct integer or string name.")
+                    # Reference IDs must be positive, unlike command positions.
+                    values["_ref"] = refs[ref] = len(commands) + 1
+                commands.append({name: values})
+            blobs.extend(item.blobs)
+        return commands, blobs
 
-            for i, cmd in enumerate(batched_commands):
-                if isinstance(cmd, list):
-                    # Only parallel queries will work.
-                    break
-                values = cmd[list(cmd.keys())[0]]
-                if "_ref" in values:
-                    updates[values["_ref"]] = i + 1
-                    values["_ref"] = i + 1
-                    assert values["_ref"] < 100000
-                for field in ("image_ref", "video_ref", "bounding_box_ref", "polygon_ref",
-                              "clip_ref", "frame_ref", "roi_1", "roi_2"):
-                    if field in values:
-                        values[field] = updates[values[field]]
-                for field in ("is_connected_to", "is_endpoint_of"):
-                    if field in values:
-                        update_condition(values[field])
-                if "connect" in values:
-                    connections = values["connect"]
-                    for connection in connections if isinstance(connections, list) else [connections]:
-                        connection["ref"] = updates[connection["ref"]]
-                if "src" in values:
-                    values["src"] = updates[values["src"]]
-                if "dst" in values:
-                    values["dst"] = updates[values["dst"]]
-                if "ref" in values:
-                    values["ref"] = updates[values["ref"]]
+    def _response_handler(self, set_index):
+        handler = getattr(self.generator, "response_handler", None)
+        if handler is None:
+            return None
+        if set_index is not None:
+            handler = partial(handler, set_index)
+        # Detect a misconfigured callback before submitting any writes.
+        inspect.signature(handler).bind(None, None, None, None, None)
+        return handler
 
-            return batched_commands
-
-        q = update_refs([cmd for query in data for cmd in query[0]])
-        blobs = [blob for query in data for blob in query[1]]
-
-        return q, blobs
-
-    def call_response_handler(self, q: Commands, blobs: Blobs, r: CommandResponses, b: Blobs):
+    def _execute(self, client, batch):
+        """Submit one transaction and measure every attempt."""
+        error_handler = getattr(self.generator, "error_handler", None)
+        strict = getattr(self.generator, "strict_response_validation", False)
         try:
-            self.generator.response_handler(q, blobs, r, b)
-        except BaseException as e:
-            logger.exception(e)
+            commands, blobs = self.generate_batch(batch)
+        except QueryError as error:
+            # No request was sent. There is no server command position or status.
+            batch.failed.update(item.index for item in batch.inputs)
+            batch.rejected_input = error.input_index
+            logger.error("%s", error)
+            invoke_callback(strict, error_handler, error)
+            with self.error_counter_lock:
+                self.error_counter += 1
+            return 1, error.response
+        if self.dry_run:
+            self.times_arr.append(0)
+            batch.succeeded_commands = len(commands)
+            return 0, []
 
-    def do_batch(self, client: Connector, batch_start: int,  data: List[Tuple[Commands, Blobs]]) -> None:
-        """
-        Executes batch of queries and blobs in the database.
+        handler = self._response_handler(batch.set_index)
+        started = time.perf_counter()
+        try:
+            result, response, _ = self.batch_command(
+                client, commands, blobs, success_statuses=self.success_statuses,
+                response_handler=handler, batch=batch, error_handler=error_handler,
+                strict_response_validation=strict)
+        finally:
+            self.times_arr.append(time.perf_counter() - started)
 
-        Args:
-            client (Connector): The database connector.
-            data (list[tuple[Commands, Blobs]]): The data to be batched.  Each tuple contains a list of commands and a list of blobs.
+        if result:
+            with self.error_counter_lock:
+                self.error_counter += 1
+        return result, response
 
-        It also provides a way for invoking a user defined function to handle the
-        responses of each of the queries executed. This function can be used to process
-        the responses from each of the corresponding queries in [Parallelizer](/python_sdk/parallel_exec/Parallelizer)
-        It will be called once per query, and it needs to have 4 parameters:
-        - requests
-        - input_blobs
-        - responses
-        - output_blobs
-        Example usage:
-        ``` python
-            class MyQueries(QueryGenerator):
-                def process_responses(requests, input_blobs, responses, output_blobs):
-                    self.requests.extend(requests)
-                    self.responses.extend(responses)
-            loader = ParallelLoader(self.client)
-            generator = MyQueries()
-            loader.ingest(generator)
-        ```
-        """
-
-        q, blobs = self.generate_batch(data)
-
-        query_time = 0
-        worker_stats = {}
-        if not self.dry_run:
-            response_handler = None
-            error_handler = None
-            strict_response_validation = False
-            if hasattr(self.generator, "response_handler") and callable(self.generator.response_handler):
-                response_handler = self.generator.response_handler
-            if hasattr(self.generator, "error_handler") and callable(self.generator.error_handler):
-                error_handler = self.generator.error_handler
-            if hasattr(self.generator, "strict_response_validation") and isinstance(self.generator.strict_response_validation, bool):
-                strict_response_validation = self.generator.strict_response_validation
-
-            # if response_handler doesn't support index, just discard the index with a wrapper.
-            if response_handler is not None:
-                parameter_count = len(inspect.signature(
-                    response_handler).parameters)
-                if parameter_count < 4 or parameter_count > 5:
-                    raise Exception("Bad Signature for response_handler :"
-                                    f"expected 6 > args > 3, got {parameter_count}")
-                if parameter_count == 4:
-                    indexless_handler = response_handler
-
-                    def response_handler(query, qblobs, resp, rblobs, qindex): return indexless_handler(
-                        query, qblobs, resp, rblobs)
-
-            result, r, b = self.batch_command(
-                client,
-                q,
-                blobs,
-                ParallelQuery.success_statuses,
-                response_handler,
-                self.commands_per_query,
-                self.blobs_per_query,
-                strict_response_validation=strict_response_validation,
-                cmd_index=batch_start,
-                error_handler=error_handler)
-            if result == 0:
-                query_time = client.get_last_query_time()
-                worker_stats["succeeded_commands"] = len(q)
-                worker_stats["succeeded_queries"] = len(data)
-                worker_stats["objects_existed"] = sum(
-                    v['status'] == 2 for i in r for k, v in i.items())
-            elif result == 1:
-                with self.error_counter_lock:
-                    self.error_counter += 1
-                worker_stats["succeeded_queries"] = 0
-                worker_stats["succeeded_commands"] = 0
-                worker_stats["objects_existed"] = 0
-            elif result == 2:
-                if client.last_query_ok():
-                    query_time = client.get_last_query_time()
-                # with result 2, some queries might have failed.
-                if isinstance(r, list):
-                    def filter_per_group(group):
-                        return group.items() if isinstance(group, dict) else ()
-                    worker_stats["succeeded_commands"] = sum(
-                        v['status'] == 0 for i in r for k, v in filter_per_group(i))
-                    worker_stats["objects_existed"] = sum(
-                        v['status'] == 2 for i in r for k, v in filter_per_group(i))
-                    sq = 0
-                    for i in range(0, len(r), self.commands_per_query):
-                        # Some errors stop the whole query from being executed
-                        # https://docs.aperturedata.io/query_language/Overview/Responses#return-status
-                        if all(v['status'] == 0 for j in r[i:i + self.commands_per_query] for k, v in filter_per_group(j)):
-                            sq += 1
-                    worker_stats["succeeded_queries"] = sq
-                else:
-                    worker_stats["succeeded_commands"] = 0
-                    worker_stats["objects_existed"] = 0
-                    worker_stats["succeeded_queries"] = 0
+    def _indexed_inputs(self, batch_start, data):
+        """Apply a partition offset once, after resolving any source slice."""
+        if isinstance(data, Wrapper):
+            for index, item in zip(data._input_indices, data, strict=True):
+                yield self.input_offset + index, item
         else:
-            query_time = 1
-            worker_stats["succeeded_commands"] = len(q)
-            worker_stats["succeeded_queries"] = len(data)
-            worker_stats["objects_existed"] = 0
+            yield from enumerate(data, self.input_offset + batch_start)
 
-        # append is thread-safe
-        self.times_arr.append(query_time)
-        self.actual_stats.append(worker_stats)
+    def do_batch(self, client: Connector, batch_start: int, data: List[Tuple[Commands, Blobs]]) -> None:
+        """Submit independent inputs, preserving generator indices across attempts."""
+        items = [QueryInput(index, query, blobs)
+                 for index, (query, blobs) in self._indexed_inputs(batch_start, data)]
+        while items:
+            batch = QueryBatch(items)
+            self._execute(client, batch)
+            if self.retry_failed_batches and batch.rejected_input is not None and len(items) > 1:
+                items = [item for item in items if item.index !=
+                         batch.rejected_input]
+                continue
+            self.actual_stats.append({"succeeded_queries": len(items) - len(batch.failed),
+                                      "succeeded_commands": batch.succeeded_commands,
+                                      "objects_existed": batch.objects_existed})
+            break
 
     def worker(self, thid: int, generator, start: int, end: int, run_event) -> None:
         # A new connection will be created for each thread
@@ -293,7 +241,8 @@ class ParallelQuery(Parallelizer.Parallelizer):
         return sum(stat["succeeded_commands"]
                    for stat in self.actual_stats)
 
-    def query(self, generator, batchsize: int = 1, numthreads: int = 4, stats: bool = False, transformers: list = None) -> None:
+    def query(self, generator, batchsize: int = 1, numthreads: int = 4, stats: bool = False,
+              transformers: list = None, retry_failed_batches: bool = False) -> None:
         """
         This function takes as input the data to be executed in specified number of threads.
         The generator yields a tuple : (array of commands, array of blobs)
@@ -302,24 +251,14 @@ class ParallelQuery(Parallelizer.Parallelizer):
             batchsize (int, optional): Number of queries per transaction. Defaults to 1.
             numthreads (int, optional): Number of parallel workers. Defaults to 4.
             stats (bool, optional): Show statistics at end of query execution. Defaults to False.
+            retry_failed_batches (bool, optional): Allow independent inputs to be retried
+                after a confirmed rejection. The entire input containing the failed
+                command is omitted. Disabled by default. Unsupported with Dask
+                and ParallelQuerySet.
             transformers (list, optional): A Transformer class, a callable, or a list of Transformer classes/callables to apply to the data. Defaults to None.
         """
 
         from aperturedb.transformers.transformer import Transformer
-
-        # Bind built-in generators before index setup or a transformer samples
-        # its first item. Raw lists/custom query generators are never rewritten.
-        version = hello_version(self.client)
-        current = generator
-        seen = set()
-        while id(current) not in seen:
-            seen.add(id(current))
-            if hasattr(current, "set_hello_version"):
-                current.set_hello_version(version)
-            if not isinstance(current, Transformer):
-                break
-            current.hello_version = version
-            current = current.data
 
         if transformers is not None:
             if not isinstance(transformers, (list, tuple)):
@@ -330,13 +269,18 @@ class ParallelQuery(Parallelizer.Parallelizer):
                         "Each transformer must be a subclass of Transformer or a callable.")
 
         use_dask = hasattr(generator, "use_dask") and generator.use_dask
+        if retry_failed_batches and (use_dask or not self._supports_retries):
+            raise ValueError(
+                "retry_failed_batches requires independent inputs without Dask or ParallelQuerySet")
+        self.retry_failed_batches = retry_failed_batches
         if use_dask:
             if transformers or isinstance(generator, Transformer):
                 raise ValueError("Transformers cannot be used with Dask mode.")
             self._reset(batchsize=batchsize, numthreads=numthreads)
             self.daskManager = DaskManager(num_workers=numthreads)
 
-        if hasattr(self, "query_setup"):
+        generator = _for_client(generator, self.client)
+        if not self.dry_run and hasattr(self, "query_setup"):
             self.query_setup(generator)
 
         if transformers and len(generator) > 0:
@@ -358,38 +302,19 @@ class ParallelQuery(Parallelizer.Parallelizer):
                 self.__class__, self.client, generator, batchsize, stats=stats, dry_run=self.dry_run)
             self.actual_stats = []
             for result in results:
-                if result is not None:
-                    self.times_arr.extend(result.times_arr)
-                    with self.error_counter_lock:
-                        self.error_counter += result.error_counter
-                    self.actual_stats.append(
-                        {"succeeded_queries": result.succeeded_queries,
-                         "succeeded_commands": result.succeeded_commands,
-                         "objects_existed": result.objects_existed})
-            self.total_actions = len(generator.df)
+                self.times_arr.extend(result.times_arr)
+                with self.error_counter_lock:
+                    self.error_counter += result.error_counter
+                self.actual_stats.append(
+                    {"succeeded_queries": result.succeeded_queries,
+                     "succeeded_commands": result.succeeded_commands,
+                     "objects_existed": result.objects_existed})
+            self.total_actions = sum(
+                result.total_actions for result in results)
 
             if stats:
                 self.print_stats()
         else:
-            # allow subclass to do verification
-            if isinstance(self, ParallelQuery) and hasattr(self, 'verify_generator') and callable(self.verify_generator):
-                self.verify_generator(generator)
-            elif len(generator) > 0:
-                if isinstance(generator[0], tuple) and isinstance(generator[0][0], list):
-                    # if len(generator[0]) > 0:
-                    #
-                    #  Not applicable to old style loaders.
-                    self.commands_per_query = len(generator[0][0])
-                    if len(generator[0][1]):
-                        self.blobs_per_query = len(generator[0][1])
-                else:
-                    logger.error(
-                        f"Could not determine query structure from:\n{generator[0]}")
-                    logger.error(type(generator[0]))
-            logger.info(
-                f"Commands per query = {self.commands_per_query}, "
-                f"Blobs per query = {self.blobs_per_query}"
-            )
             self.batched_run(generator, batchsize, numthreads, stats)
 
     def print_stats(self) -> None:
@@ -438,10 +363,3 @@ class ParallelQuery(Parallelizer.Parallelizer):
             print("Sample of data to be ingested:")
             for i in range(sample_count):
                 print(self.generator[i])
-
-
-def execute_batch(q: Commands, blobs: Blobs, db: Connector, *args, **kwargs) -> Tuple[int, CommandResponses, Blobs]:
-    from aperturedb.CommonLibrary import execute_query, issue_deprecation_warning
-    issue_deprecation_warning(
-        "ParallelQuery.execute_batch", "CommonLibrary.execute_query")
-    return execute_query(db, q, blobs, *args, **kwargs)

@@ -32,9 +32,9 @@ def store():
     result.embedding_function = LocalEmbeddings()
     result.dimensions = 3
     result.descriptor_class = 'Recipes'
-    result._modern = True
     result.batch_size = 2
-    result.connection = SimpleNamespace(hello_version=2)
+    result.connection = SimpleNamespace()
+    result._legacy = False
     result._execute = Mock(return_value=([], []))
     return result
 
@@ -89,6 +89,31 @@ def test_upsert_has_one_atomic_delete_and_insert_transaction_per_batch():
                'Recipes' for item in query[1:])
     assert np.array_equal(np.frombuffer(
         blobs[0], dtype=np.float32), [1., 0., 0.])
+
+
+def test_disabled_indexes_allow_ingestion_without_recreation_or_vector_search():
+    client = Mock()
+    client.clone.return_value = client
+    definition = {"target": "descriptor", "class": "Recipes", "disabled": True}
+    vector = {**definition, "kind": "flat", "property": "_blob",
+              "params": {"dimensions": 3, "metric": ["CS"]}}
+    ordered = {**definition, "kind": "ordered", "property": "uniqueid"}
+
+    def query(commands, blobs=None):
+        if "GetIndexes" in commands[0]:
+            prop = commands[0]["GetIndexes"]["property"]
+            index = {"_blob": vector, "uniqueid": ordered}[prop]
+            return [{"GetIndexes": {"status": 0, "indexes": [index]}}], []
+        return [{next(iter(command)): {"status": 0}} for command in commands], []
+
+    client.query.side_effect = query
+    vectorstore = ApertureDB(
+        LocalEmbeddings(), descriptor_class="Recipes", client=client)
+    assert vectorstore.add_texts(["rice"], ids=["a"]) == ["a"]
+    with pytest.raises(ValueError, match="No matching vector index"):
+        vectorstore.similarity_search("rice")
+    assert [next(iter(command)) for call in client.query.call_args_list for command in call.args[0]
+            if "GetIndexes" not in command] == ["DeleteDescriptor", "AddDescriptor"]
 
 
 def test_mixed_existing_and_missing_document_ids_are_supported():

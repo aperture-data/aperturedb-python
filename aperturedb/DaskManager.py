@@ -7,6 +7,7 @@ parallel distributed processing.
 """
 from __future__ import annotations
 import logging
+from itertools import accumulate
 import time
 import dask
 from dask.distributed import Client, LocalCluster, progress
@@ -47,57 +48,51 @@ class DaskManager:
         self._cluster.close()
 
     def run(self, QueryClass: type[ParallelQuery], client: Connector, generator, batchsize, stats, dry_run=False):
-        def process(df, config, connector_type, dry_run):
-            metrics = Stats()
-            # Dask reads data in partitions, and the first partition is of 2 rows, with all
-            # values as 'foo'. This is for sampling the column names and types. Should not process
-            # those rows.
-            if len(df) == 2:
-                if (df.iloc[0, 0] == "a" and df.isna().iloc[1, 0]) or df.iloc[0, 0] == "foo":
-                    return
-            client = connector_type(config=config)
-            try:
-                import inspect
-                sig = inspect.signature(QueryClass.__init__)
-                if "dry_run" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                    loader = QueryClass(client, dry_run=dry_run)
-                else:
-                    loader = QueryClass(client)
-                    loader.dry_run = dry_run
-                for i in range(0, len(df), batchsize):
-                    end = min(i + batchsize, len(df))
-                    slice = df[i:end]
-                    options = dict(getattr(generator, "_csv_options", {}))
-                    options["blobs_relative_to_csv"] = generator.blobs_relative_to_csv
-                    for option in ("class_name", "image_class", "hello_version"):
-                        if hasattr(generator, option):
-                            options[option] = getattr(generator, option)
-                    data = generator.__class__(filename=generator.filename,
-                                               df=slice, **options)
+        start_time = time.time()
+        # CSV partitions may all start their pandas index at zero. Count actual
+        # rows once so handlers can refer to the original order of the CSV.
+        lengths = generator.df.map_partitions(len).compute().tolist()
+        offsets = accumulate(lengths, initial=0)
 
-                    loader.query(generator=data, batchsize=len(
-                        slice), numthreads=1, stats=False)
+        parser = type(generator)
+        filename = generator.filename
+        options = dict(generator._csv_options,
+                       blobs_relative_to_csv=generator.blobs_relative_to_csv)
+        for name in ("class_name", "image_class"):
+            if hasattr(generator, name):
+                options[name] = getattr(generator, name)
+        callbacks = {name: vars(generator)[name] for name in ("response_handler", "error_handler")
+                     if name in vars(generator)}
+
+        # These tasks submit writes. Dask must not infer metadata by executing
+        # the function on synthetic data or reuse a prior submission.
+        @dask.delayed(pure=False)
+        def process(df, offset, config, connector_type):
+            metrics = Stats()
+            metrics.total_actions = len(df)
+            worker = connector_type(config=config)
+            try:
+                loader = QueryClass(worker, dry_run=dry_run)
+                for i in range(0, len(df), batchsize):
+                    frame = df.iloc[i:i + batchsize]
+                    data = parser(filename=filename, df=frame, **options)
+                    for name, callback in callbacks.items():
+                        setattr(data, name, callback)
+                    loader.input_offset = offset + i
+                    loader.query(generator=data, batchsize=len(frame),
+                                 numthreads=1, stats=False)
                     metrics.times_arr.extend(loader.times_arr)
                     metrics.error_counter += loader.error_counter
                     metrics.succeeded_queries += loader.get_succeeded_queries()
                     metrics.succeeded_commands += loader.get_succeeded_commands()
-
+                    metrics.objects_existed += loader.get_objects_existed()
                 return metrics
-
             finally:
-                client.close()
+                worker.close()
 
-        start_time = time.time()
-        # Each process authenticates independently so rotating its tokens cannot
-        # invalidate a session used by the parent or another process.
-        computation = generator.df.map_partitions(
-            process,
-            client.config,
-            type(client),
-            dry_run)
-        computation = computation.persist()
+        tasks = [process(partition, offset, client.config, type(client))
+                 for partition, offset in zip(generator.df.to_delayed(), offsets)]
         if stats:
-            progress(computation)
-        results = computation.compute()
-
-        return results, time.time() - start_time
+            tasks = dask.persist(*tasks)
+            progress(tasks)
+        return dask.compute(*tasks), time.time() - start_time

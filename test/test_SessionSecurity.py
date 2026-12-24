@@ -7,7 +7,8 @@ from uuid import uuid4
 
 import pytest
 
-from aperturedb.Connector import UnauthenticatedException
+from aperturedb.ParallelLoader import ParallelLoader
+from aperturedb.QueryError import QueryError
 
 
 def execute(client, command, **arguments):
@@ -43,7 +44,7 @@ def test_user_change_recovers_before_local_expiry(db, user):
     client, name, _ = user
     old = client.shared_data.session
     assert old.valid()
-    execute(db, "UpdateUser", username=name, password="ChangedPassword2!")
+    execute(db, "AlterUser", username=name, password="ChangedPassword2!")
     client.config.password = "ChangedPassword2!"
     execute(client, "AddEntity", **{"class": name})
     assert client.shared_data.session is not old
@@ -54,21 +55,37 @@ def test_user_change_recovers_before_local_expiry(db, user):
 
 def test_role_change_applies_to_existing_connection(db, user):
     client, name, role = user
-    execute(db, "UpdateRole", name=role, objects={"create": False})
+    execute(db, "AlterRole", name=role, objects={"create": False})
     response, _ = client.query([{"AddEntity": {"class": name}}])
     assert client.check_status(response) < 0, response
     result = execute(db, "FindEntity", with_class=name,
                      results={"count": True})
     assert result["count"] == 1
-    execute(db, "UpdateRole", name=role, objects={"create": True})
+    execute(db, "AlterRole", name=role, objects={"create": True})
     execute(client, "AddEntity", **{"class": name})
+
+
+def test_write_only_loader_needs_no_schema_access(db, user):
+    client, name, role = user
+    execute(db, "AlterRole", name=role, objects={
+        "read": False, "update": False, "delete": False})
+    response, _ = client.query([{"GetSchema": {}}])
+    assert response.header["status"] == 403
+
+    loader = ParallelLoader(client)
+    try:
+        loader.ingest([([{"AddEntity": {"class": name}}], [])], numthreads=1)
+        assert loader.get_succeeded_queries() == 1
+    finally:
+        loader.client.close()
+    result = execute(db, "FindEntity", with_class=name,
+                     results={"count": True})
+    assert result["count"] == 2
 
 
 def test_configured_token_stops_after_user_change(db, user):
     # A signed token cannot be passed to Authenticate, so once the server
     # rejects a configured token the SDK cannot replace it.
-    if not db.shared_data.session.signed:
-        pytest.skip("This server issues refreshable sessions")
     _, name, _ = user
     token = execute(db, "Authenticate", username=name,
                     password="SdkSessionPassword1!")["token"]
@@ -76,9 +93,13 @@ def test_configured_token_stops_after_user_change(db, user):
         db.config, username=None, password="", token=token))
     try:
         execute(client, "AddEntity", **{"class": name})
-        execute(db, "UpdateUser", username=name, password="ChangedPassword2!")
-        with pytest.raises(UnauthenticatedException):
+        execute(db, "AlterUser", username=name, password="ChangedPassword2!")
+        with pytest.raises(QueryError) as caught:
             client.query([{"AddEntity": {"class": name}}])
+        assert caught.value.code == "unauthenticated"
+        assert caught.value.query_status == 401
+        assert caught.value.status is None
+        assert caught.value.command_index is None
         assert client.shared_data.session.session_token == token
         result = execute(db, "FindEntity", with_class=name,
                          results={"count": True})
@@ -89,7 +110,7 @@ def test_configured_token_stops_after_user_change(db, user):
 
 def test_password_change_does_not_retry_write_with_old_credentials(db, user):
     client, name, _ = user
-    execute(db, "UpdateUser", username=name, password="ChangedPassword2!")
+    execute(db, "AlterUser", username=name, password="ChangedPassword2!")
     with pytest.raises(Exception):
         client.query([{"AddEntity": {"class": name}}])
     assert client.shared_data.session is None
@@ -111,12 +132,12 @@ def test_concurrent_clones_reauthenticate_once(db, user, monkeypatch):
 
             def record(q, *args, _original=original, **kwargs):
                 command = next(iter(q[0]))
-                if command in ("Authenticate", "RefreshToken"):
+                if command == "Authenticate":
                     calls.append(command)
                 return _original(q, *args, **kwargs)
 
             monkeypatch.setattr(clone, "_query", record)
-        execute(db, "UpdateRole", name=role, objects={"update": False})
+        execute(db, "AlterRole", name=role, objects={"update": False})
 
         def write(clone):
             ready.wait(timeout=10)
@@ -126,9 +147,7 @@ def test_concurrent_clones_reauthenticate_once(db, user, monkeypatch):
             futures = [pool.submit(write, clone) for clone in clients]
             for future in futures:
                 future.result(timeout=20)
-        # 0.20 tries the refresh token first; 1.0 signed tokens have none.
-        assert calls == (["RefreshToken", "Authenticate"]
-                         if not db.shared_data.session.signed else ["Authenticate"])
+        assert calls == ["Authenticate"]
         result = execute(db, "FindEntity", with_class=name,
                          results={"count": True})
         assert result["count"] == 1 + len(clients)

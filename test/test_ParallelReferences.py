@@ -8,9 +8,17 @@ from uuid import uuid4
 from PIL import Image
 import pytest
 
+from aperturedb.CommonLibrary import QueryBatch
+from aperturedb.QueryError import QueryInput
 from aperturedb.Connector import Connector
 from aperturedb.ConnectorRest import ConnectorRest
 from aperturedb.ParallelQuery import ParallelQuery
+
+
+def build_batch(data):
+    batch = QueryBatch([QueryInput(i, query, blobs)
+                        for i, (query, blobs) in enumerate(data)])
+    return ParallelQuery.generate_batch(batch)
 
 
 @pytest.mark.parametrize('field', ['image_ref', 'video_ref', 'bounding_box_ref', 'polygon_ref',
@@ -18,7 +26,7 @@ from aperturedb.ParallelQuery import ParallelQuery
 def test_owner_references_are_remapped_for_each_batched_query(field):
     query = [{'FindImage': {'_ref': 10}}, {'FindBoundingBox': {'_ref': 20}},
              {'FindImage': {field: 20}}]
-    commands, _ = ParallelQuery.__new__(ParallelQuery).generate_batch([
+    commands, _ = build_batch([
         (copy.deepcopy(query), []), (copy.deepcopy(query), [])])
     assert commands[2]['FindImage'][field] == 2
     assert commands[5]['FindImage'][field] == 5
@@ -30,7 +38,7 @@ def test_connect_arrays_and_nested_relationships_are_remapped():
              {'AddEntity': {'connect': [{'ref': 'parent', 'class': 'Rel'}]}},
              {'FindEntity': {'is_connected_to': {'any': [{'all': [{'ref': 'parent'}]}]},
                              'is_endpoint_of': {'ref': 'edge'}}}]
-    commands, _ = ParallelQuery.__new__(ParallelQuery).generate_batch([
+    commands, _ = build_batch([
         (copy.deepcopy(query), []), (copy.deepcopy(query), [])])
     assert commands[6]['AddEntity']['connect'][0]['ref'] == 5
     assert commands[7]['FindEntity']['is_connected_to']['any'][0]['all'][0]['ref'] == 5
@@ -39,10 +47,7 @@ def test_connect_arrays_and_nested_relationships_are_remapped():
 
 @pytest.mark.skipif(not os.getenv('ADB_COMPAT_ENDPOINTS'), reason='Set ADB_COMPAT_ENDPOINTS for native live tests')
 def test_native_parallel_owner_references():
-    endpoints = [entry for entry in json.loads(
-        os.environ['ADB_COMPAT_ENDPOINTS']) if entry['hello_version'] == 2]
-    if not endpoints:
-        pytest.skip('No native hello-v2 endpoint configured')
+    endpoints = json.loads(os.environ['ADB_COMPAT_ENDPOINTS'])
     for endpoint in endpoints:
         cls = ConnectorRest if endpoint.get('rest') else Connector
         client = cls(host=endpoint.get('host', '127.0.0.1'), port=endpoint['port'],
@@ -64,8 +69,7 @@ def test_native_parallel_owner_references():
                          {'AddEntity': {'class': name, 'connect': [
                              {'ref': 10, 'class': 'SourceImage'}, {'ref': 20, 'class': 'SourceBox'}]}}]
                 data.append((query, [image.getvalue()]))
-            commands, blobs = ParallelQuery.__new__(
-                ParallelQuery).generate_batch(data)
+            commands, blobs = build_batch(data)
             response, _ = client.query(commands, blobs)
             assert all(next(iter(item.values()))[
                        'status'] == 0 for item in response), response

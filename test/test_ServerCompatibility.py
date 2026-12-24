@@ -1,31 +1,30 @@
-"""Command-helper compatibility independent of live server credentials."""
+"""Command helpers for both supported server protocols, without a database."""
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from aperturedb.DataModels import DescriptorDataModel, DescriptorSetDataModel, ImageDataModel
 from aperturedb.DescriptorEngines import descriptor_search
+from aperturedb.Query import ObjectType, Query, generate_add_query
 from aperturedb.Descriptors import Descriptors
 from aperturedb.ServerCompatibility import descriptor_selector, schema_for_display
 from aperturedb.Utils import Utils
+from aperturedb.types import QueryResults
 
 
-def client(version):
+def client():
     result = MagicMock()
-    result.hello_version = version
     result.clone.return_value = result
     result.last_query_ok.return_value = True
     return result
 
 
-@pytest.mark.parametrize("version,key", [(1, "set"), (2, "with_class")])
-def test_descriptor_selector_uses_only_hello(version, key):
-    db = client(version)
-    assert descriptor_selector(db, "Faces") == {key: "Faces"}
-    db.query.assert_not_called()
+def test_descriptor_selector_names_the_class():
+    assert descriptor_selector("Faces") == {"with_class": "Faces"}
 
 
 def test_modern_search_uses_vector_definition_and_explicit_metric():
-    db = client(2)
+    db = client()
     db.query.return_value = ([{"GetIndexes": {"status": 0, "indexes": [{
         "kind": "hnsw", "params": {"metric": ["CS"]}
     }, {
@@ -39,42 +38,49 @@ def test_modern_search_uses_vector_definition_and_explicit_metric():
                for call in db.query.call_args_list)
 
 
-@pytest.mark.parametrize("version,command", [(1, "AddDescriptorSet"), (2, "CreateIndex")])
-def test_vector_creation_preserves_metadata_and_engine_settings(version, command):
-    utils = Utils(client(version))
+def test_vector_search_selects_only_active_indexes():
+    db = client()
+    definition = {"target": "descriptor", "class": "Faces", "property": "_blob",
+                  "params": {"dimensions": 8, "metric": ["L2"]}}
+    indexes = [{**definition, "kind": "flat", "disabled": True},
+               {**definition, "kind": "hnsw", "disabled": False}]
+    db.query.return_value = (
+        [{"GetIndexes": {"status": 0, "indexes": indexes}}], [])
+    assert Utils(db).get_vector_indexes("Faces") == indexes
+    assert descriptor_search(db, "Faces")["engine"] == "HNSW"
+    with pytest.raises(ValueError, match="No matching vector index"):
+        descriptor_search(db, "Faces", "Flat")
+    indexes[1]["disabled"] = True
+    with pytest.raises(ValueError, match="No matching vector index"):
+        descriptor_search(db, "Faces")
+
+
+def test_vector_creation_preserves_metadata_and_engine_settings():
+    utils = Utils(client())
     engines = {"hnsw": {"M": 24, "lazy_indexing": True}}
     with patch.object(utils, "execute", return_value=([], [])) as execute:
         assert utils.create_vector_index("Faces", 8, ["L2", "CS"], engines,
                                          {"model": "v1"})
-    body = execute.call_args.args[0][0][command]
-    if version == 2:
-        assert body == {"target": "descriptor", "class": "Faces", "property": "_blob",
-                        "kind": "hnsw", "params": {"dimensions": 8, "metric": ["L2", "CS"],
-                                                   "M": 24, "lazy_indexing": True},
-                        "metadata": {"model": "v1"}}
-    else:
-        assert body == {"name": "Faces", "dimensions": 8,
-                        "metric": ["L2", "CS"], "engines": engines,
-                        "properties": {"model": "v1"}}
+    body = execute.call_args.args[0][0]["CreateIndex"]
+    assert body == {"target": "descriptor", "class": "Faces", "property": "_blob",
+                    "kind": "hnsw", "params": {"dimensions": 8, "metric": ["L2", "CS"],
+                                               "M": 24, "lazy_indexing": True},
+                    "metadata": {"model": "v1"}}
 
 
-@pytest.mark.parametrize("version", [1, 2])
-def test_kind_and_params_select_one_index(version):
-    utils = Utils(client(version))
+def test_kind_and_params_select_one_index():
+    utils = Utils(client())
     with patch.object(utils, "execute") as execute:
         assert utils.create_vector_index(
             "Faces", 8, kind="ivf", params={"nlist": 32})
     [command] = execute.call_args.args[0]
-    if version == 2:
-        assert command["CreateIndex"]["kind"] == "ivf"
-        assert command["CreateIndex"]["params"] == {
-            "metric": "CS", "dimensions": 8, "nlist": 32}
-    else:
-        assert command["AddDescriptorSet"]["engines"] == {"ivf": {"nlist": 32}}
+    assert command["CreateIndex"]["kind"] == "ivf"
+    assert command["CreateIndex"]["params"] == {
+        "metric": "CS", "dimensions": 8, "nlist": 32}
 
 
 def test_configured_engines_create_separate_indexes_in_one_query():
-    utils = Utils(client(2))
+    utils = Utils(client())
     with patch.object(utils, "execute") as execute:
         assert utils.create_vector_index(
             "Faces", 8, engines={"flat": {}, "ivf": {"nprobe": 2}})
@@ -84,8 +90,8 @@ def test_configured_engines_create_separate_indexes_in_one_query():
     assert commands[1]["params"]["nprobe"] == 2
 
 
-def test_legacy_named_helper_creates_native_vector_index_on_modern_server():
-    utils = Utils(client(2))
+def test_add_descriptorset_creates_a_native_vector_index():
+    utils = Utils(client())
     with patch.object(utils, "execute", return_value=([], [])) as execute:
         assert utils.add_descriptorset(
             "Faces", 8, engine=["Flat"], properties={"model": "v1"})
@@ -94,7 +100,7 @@ def test_legacy_named_helper_creates_native_vector_index_on_modern_server():
 
 
 def test_modern_descriptor_class_listing_and_count():
-    utils = Utils(client(2))
+    utils = Utils(client())
     with patch.object(utils, "get_indexes", return_value=[{"class": "Faces", "kind": "flat"}, {"class": "Faces", "kind": "hnsw"}, {"class": "Text", "kind": "ivf"}]):
         assert utils.get_descriptorset_list() == ["Faces", "Text"]
         assert utils.count_descriptorsets() == 2
@@ -104,19 +110,37 @@ def test_modern_descriptor_class_listing_and_count():
         "with_class": "Faces", "results": {"count": True}}}]
 
 
-def test_modern_class_removal_is_one_transaction():
-    utils = Utils(client(2))
-    with patch.object(utils, "get_schema", return_value={"nodes": [{"type": "descriptor", "class": "Faces"}], "edges": []}), \
-            patch.object(utils, "get_indexes", return_value=[{
-                "target": "descriptor", "class": "Faces", "property": "_blob", "kind": "flat"}]), \
-            patch.object(utils, "execute", return_value=([], [])) as run:
-        assert utils.remove_descriptorset("Faces")
-    assert run.call_args.args[0] == [
-        {"DeleteDescriptor": {"with_class": "Faces"}},
-        {"RemoveIndex": {"target": "descriptor", "class": "Faces",
-                         "property": "_blob", "kind": "flat"}},
-        {"RemoveClass": {"target": "descriptor", "class": "Faces"}},
+@pytest.mark.parametrize("state", [{"disabled": False, "progress": {}}, {"disabled": True}])
+def test_descriptor_removal_requires_retirement_in_the_deleting_transaction(state):
+    db = client()
+    definition = {"target": "descriptor", "class": "Faces",
+                  "property": "_blob", "kind": "flat"}
+    db.query.side_effect = [
+        ([{"GetIndexes": {"status": 0, "indexes": [
+            {**definition, "params": {"dimensions": 8}, **state},
+            {**definition, "class": "Other"},
+        ]}}], []),
+        ([{"DeleteDescriptor": {"status": 0}}, {"RemoveIndex": {"status": 0}}], []),
     ]
+    assert Utils(db).remove_descriptorset("faces")
+    assert [call.args[0] for call in db.query.call_args_list] == [
+        [{"GetIndexes": {}}],
+        [{"DeleteDescriptor": {"with_class": "faces", "require_class_retirement": True}},
+         {"RemoveIndex": definition}],
+    ]
+
+
+def test_descriptor_removal_reports_a_failed_retirement_check():
+    db = client()
+    db.query.side_effect = [
+        ([{"GetIndexes": {"status": 0, "indexes": []}}], []),
+        (QueryResults([{"DeleteDescriptor": {"status": -1, "info": "Class is still referenced"}}],
+                      {"version": 3, "status": 422, "outcome": "rolled_back",
+                       "code": "invalid_command"}), []),
+    ]
+    db.last_query_ok.side_effect = [True, False]
+    assert not Utils(db).remove_descriptorset("Faces")
+    assert db.query.call_count == 2
 
 
 def test_index_normalization_preserves_new_metadata_progress_and_endpoints():
@@ -130,18 +154,36 @@ def test_index_normalization_preserves_new_metadata_progress_and_endpoints():
     assert Utils._parse_indexes([edge]) == [edge]
 
 
+def test_property_helpers_report_only_active_indexes():
+    utils = Utils(client())
+    definition = {"target": "entity", "class": "Person", "kind": "ordered"}
+    indexes = [{**definition, "property": "id", "disabled": True},
+               {**definition, "property": "name", "disabled": True},
+               {**definition, "property": "name", "kind": "trigram", "disabled": False}]
+    with patch.object(utils, "get_indexes", return_value=indexes):
+        assert utils.get_indexed_props("Person") == ["name"]
+        lookup = utils._indexed_lookup()
+        assert not lookup("entity", "Person", "id")
+        assert lookup("entity", "Person", "name")
+
+
+def test_property_creation_does_not_count_disabled_indexes_as_success():
+    utils = Utils(client())
+    with patch.object(utils, "get_indexes", return_value=[{"disabled": True}]), \
+            patch.object(utils, "execute", side_effect=Exception("Index conflict")):
+        assert not utils.create_entity_index("Person", "id")
+        classes = {"src": "People", "connection": "owns", "dst": "Assets"}
+        target = {"src": "entity", "dst": "image"}
+        assert not utils.create_connection_index(classes, "id", target=target)
+
+
 def test_typed_index_helper_selects_native_object_type():
-    utils = Utils(client(2))
+    utils = Utils(client())
     with patch.object(utils, "_has_index", return_value=False), \
             patch.object(utils, "execute", return_value=([], [])) as execute:
         assert utils.create_entity_index("image:Assets", "id")
     assert execute.call_args.args[0][0]["CreateIndex"] == {
         "target": "image", "class": "Assets", "property": "id", "kind": "ordered"}
-    legacy = Utils(client(1))
-    with patch.object(legacy, "_has_index", return_value=False), \
-            patch.object(legacy, "execute", return_value=([], [])) as execute:
-        assert legacy.create_entity_index("image:Assets", "id")
-    assert execute.call_args.args[0][0]["CreateIndex"]["class"] == "image:Assets"
 
 
 def test_schema_display_keeps_same_named_classes_distinct_without_mutation():
@@ -158,7 +200,7 @@ def test_schema_display_keeps_same_named_classes_distinct_without_mutation():
 
 
 def test_descriptor_wrapper_sends_modern_search_and_leaves_input_vector_order():
-    db = client(2)
+    db = client()
     descriptors = Descriptors(db)
     with patch("aperturedb.Descriptors.descriptor_search", return_value={
         "with_class": "Faces", "engine": "Flat", "metric": "CS"}), \
@@ -171,7 +213,7 @@ def test_descriptor_wrapper_sends_modern_search_and_leaves_input_vector_order():
 
 
 def test_connection_metadata_uses_endpoint_object_targets():
-    utils = Utils(client(2))
+    utils = Utils(client())
     with pytest.raises(ValueError, match="endpoint types"):
         utils.create_connection_index("owns", "id")
     classes = {"src": "People", "connection": "owns", "dst": "Assets"}
@@ -188,34 +230,41 @@ def test_connection_metadata_uses_endpoint_object_targets():
                         "property": "id", "kind": "ordered"}
 
 
-def test_removing_vector_class_removes_endpoint_scoped_dependencies():
-    utils = Utils(client(2))
-    selector = {"class": {"src": "People", "connection": "owns", "dst": "Faces"},
-                "target": {"src": "entity", "dst": "descriptor"}}
-    edge = {**selector, "matched": 1}
-    definition = {**selector, "property": "id", "kind": "ordered"}
-    with patch.object(utils, "get_schema", return_value={"nodes": [{"type": "descriptor", "class": "Faces"}], "edges": [edge]}), \
-            patch.object(utils, "get_indexes", return_value=[definition]), \
-            patch.object(utils, "execute", return_value=([], [])) as run:
+def test_descriptor_removal_targets_indexes_at_either_endpoint_once():
+    utils = Utils(client())
+
+    def index(src, dst, source_type="descriptor", destination_type="descriptor"):
+        return {"class": {"src": src, "connection": "owns", "dst": dst},
+                "target": {"src": source_type, "dst": destination_type},
+                "property": "id", "kind": "ordered"}
+
+    selected = [index("People", "Faces", source_type="entity"),
+                index("Faces", "People", destination_type="entity"),
+                index("Faces", "Faces")]
+    unrelated = [index("Faces", "Other", source_type="entity"),
+                 index("Other", "Faces", destination_type="image"),
+                 {"target": "entity", "class": "Faces",
+                  "property": "id", "kind": "ordered"}]
+    with patch.object(utils, "get_indexes", return_value=selected + unrelated), \
+            patch.object(utils, "execute") as run:
         assert utils.remove_descriptorset("Faces")
+    run.assert_called_once()
     assert run.call_args.args[0] == [
-        {"DeleteDescriptor": {"with_class": "Faces"}},
-        {"RemoveIndex": definition},
-        {"RemoveClass": selector},
-        {"RemoveClass": {"target": "descriptor", "class": "Faces"}},
+        {"DeleteDescriptor": {"with_class": "Faces", "require_class_retirement": True}},
+        *({"RemoveIndex": definition} for definition in selected),
     ]
 
 
 def test_get_connection_indexes_maps_generic_filter_to_partial_endpoint_target():
-    utils = Utils(client(2))
+    utils = Utils(client())
     with patch.object(utils, "execute", return_value=([{"GetIndexes": {"indexes": []}}], [])) as run:
         assert utils.get_indexes(target="connection", class_name="owns") == []
     assert run.call_args.args[0] == [
         {"GetIndexes": {"target": {}, "class": {"connection": "owns"}}}]
 
 
-def test_partial_endpoint_filters_use_grouped_classes_on_typed_servers():
-    utils = Utils(client(2))
+def test_partial_endpoint_filters_use_grouped_classes():
+    utils = Utils(client())
     with patch.object(utils, "execute", return_value=([{"GetIndexes": {"indexes": []}}], [])) as run:
         utils.get_indexes(target={"dst": "image"},
                           class_name={"connection": "entity:owns", "src": "People"})
@@ -224,15 +273,16 @@ def test_partial_endpoint_filters_use_grouped_classes_on_typed_servers():
 
 
 def test_missing_descriptor_class_removal_is_idempotent():
-    utils = Utils(client(2))
-    with patch.object(utils, "get_schema", return_value={"nodes": [], "edges": []}), \
+    utils = Utils(client())
+    with patch.object(utils, "get_indexes", return_value=[]), \
             patch.object(utils, "execute") as run:
         assert utils.remove_descriptorset("Missing")
-    run.assert_not_called()
+    run.assert_called_once_with([{"DeleteDescriptor": {
+        "with_class": "Missing", "require_class_retirement": True}}], success_statuses=[0, 2])
 
 
 def test_schema_diagram_uses_distinct_safe_node_ids_for_typed_classes():
-    utils = Utils(client(2))
+    utils = Utils(client())
     schema = {"status": 0, "nodes": [
         {"type": "entity", "class": "Same", "matched": 1, "properties": {}},
         {"type": "image", "class": "Same", "matched": 1, "properties": {}},
@@ -246,7 +296,7 @@ def test_schema_diagram_uses_distinct_safe_node_ids_for_typed_classes():
 
 
 def test_connection_index_display_is_scoped_to_its_endpoint_categories():
-    utils = Utils(client(2))
+    utils = Utils(client())
     classes = {"src": "People", "connection": "owns", "dst": "Assets"}
     definitions = [{"target": {"src": "entity", "dst": "image"},
                     "class": classes, "property": "id", "kind": "ordered"}]
@@ -259,7 +309,7 @@ def test_connection_index_display_is_scoped_to_its_endpoint_categories():
 
 @pytest.mark.parametrize("remaining,success", [(0, True), (1, False)])
 def test_remove_all_native_objects_uses_valid_selectors_atomically(remaining, success):
-    utils = Utils(client(2))
+    utils = Utils(client())
     definition = {"target": "descriptor", "class": "Faces",
                   "property": "_blob", "kind": "flat"}
     schema = {"nodes": [{"type": "blob", "class": "Files",
@@ -288,9 +338,84 @@ def test_remove_all_native_objects_uses_valid_selectors_atomically(remaining, su
     run.assert_called_once()
 
 
-def test_schema_display_accepts_a_typed_schema_without_classes():
+def test_schema_display_accepts_a_schema_without_classes():
     displayed = schema_for_display({"status": 0, "nodes": None, "edges": None})
     assert displayed["entities"] == {"returned": 0, "classes": {}}
     assert displayed["connections"] == {"returned": 0, "classes": {}}
-    legacy = {"entities": None, "connections": None}
-    assert schema_for_display(legacy) is legacy
+
+
+def test_v1_descriptor_models_and_search_use_one_set_for_all_engines():
+    db = client()
+    db.protocol_version = 1
+    engines = {"flat": {}, "hnsw": {"M": 16}}
+    definition = DescriptorSetDataModel(
+        name="Faces", dimensions=2, engines=engines, metric="CS")
+    commands, _, _ = generate_add_query(definition, client=db)
+    assert commands == [{"AddDescriptorSet": {
+        "name": "Faces", "dimensions": 2, "metric": "CS",
+        "engines": engines, "properties": {"id": definition.id}}}]
+    descriptor = DescriptorDataModel(vector=[1., 0.], set=definition)
+    commands, blobs, _ = generate_add_query(descriptor, client=db)
+    add = commands[0]["AddDescriptor"]
+    assert add["set"] == "Faces" and "class" not in add
+    db.query.return_value = ([{"FindDescriptorSet": {
+        "status": 0, "entities": [{"_name": "Faces", "_dimensions": 2,
+                                   "_metrics": ["CS"], "_engines": engines}]}}], [])
+    spec = Query.spec(with_class="descriptor:Faces",
+                      vector=[1., 0.], k_neighbors=1)
+    commands, inputs = spec.query(client=db)
+    assert inputs == blobs
+    find = commands[0]["FindDescriptor"]
+    assert find["set"] == "Faces" and "with_class" not in find
+    assert find["engine"] == "Flat" and find["metric"] == "CS"
+    with pytest.raises(ValueError, match="max_exact_scan"):
+        descriptor_search(db, "Faces", max_exact_scan=100)
+
+
+def test_v1_media_models_and_queries_do_not_use_application_classes(tmp_path):
+    db = client()
+    db.protocol_version = 1
+    filename = tmp_path / "image"
+    filename.write_bytes(b"image contents")
+    photo = ImageDataModel(url=str(filename))
+    commands, blobs, _ = generate_add_query(photo, client=db)
+    assert "class" not in commands[0]["AddImage"]
+    assert blobs == [filename.read_bytes()]
+    commands, blobs, _ = generate_add_query(
+        photo, cached=[photo.id], client=db)
+    assert "with_class" not in commands[0]["FindImage"] and not blobs
+    spec = Query.spec(with_class="Photos")
+    spec.db_object = ObjectType.IMAGE
+    with pytest.raises(ValueError, match="application classes"):
+        spec.query(client=db)
+
+
+def test_v1_index_cleanup_preserves_descriptor_manager_indexes():
+    db = client()
+    db.protocol_version = 1
+    utils = Utils(db)
+    indexes = [{"target": "entity", "class": "_Descriptor", "property": "_set_name",
+                "kind": "ordered"},
+               {"target": "entity", "class": "_DescriptorSet", "property": "_name",
+                "kind": "ordered"},
+               {"target": "entity", "class": "_Descriptor", "property": "_create_txn",
+                "kind": "ordered"}]
+    user = {"target": "entity", "class": "_Descriptor",
+            "property": "user_id", "kind": "ordered"}
+    with patch.object(utils, "get_indexes", side_effect=[indexes + [user], indexes]), \
+            patch.object(utils, "execute") as execute:
+        assert utils.remove_all_indexes()
+    execute.assert_called_once_with([{"RemoveIndex": user}])
+
+
+@pytest.mark.parametrize("version,command", [(1, "UpdateUser"), (3, "AlterUser")])
+def test_personal_token_commands(version, command):
+    db = client()
+    db.protocol_version = version
+    utils = Utils(db)
+    with patch.object(utils, "execute") as execute:
+        utils.assign_token("alice", "example")
+        utils.remove_token("alice", "example")
+    assert [call.args[0] for call in execute.call_args_list] == [
+        [{command: {"username": "alice", key: ["example"]}}]
+        for key in ("add_tokens", "remove_tokens")]

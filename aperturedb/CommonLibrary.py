@@ -4,10 +4,9 @@ This will not have a big class structure, but rather a collection of functions
 This is the place to put functions that are reused in codebase.
 """
 import importlib
-import math
 import os
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional, Tuple, Dict, Union
 import logging
 import json
@@ -16,7 +15,7 @@ from aperturedb.Configuration import Configuration
 from aperturedb.Connector import Connector
 from aperturedb.ConnectorRest import ConnectorRest
 from aperturedb.types import Blobs, CommandResponses, Commands
-from aperturedb.LoggingUtils import censor_tokens
+from aperturedb.QueryError import QueryError, QueryInput, command_result, is_error_status
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +89,7 @@ def _create_configuration_from_json(config: Union[Dict, str],
         assert "username" in config, "username is required for password login"
         assert "password" in config, "password is required for password login"
 
-    # These fields have no default in the Configuration class.
-    if 'port' not in config:
-        config["port"] = 55555
+    config.setdefault("port", None)
 
     if name is not None:
         config["name"] = name  # will overwrite the name in the config
@@ -257,138 +254,241 @@ def create_connector(
     return __create_connector(config)
 
 
-def execute_query(client: Connector, query: Commands,
-                  blobs: Blobs = [],
-                  success_statuses: list[int] = [0],
-                  response_handler: Optional[Callable] = None, commands_per_query: int = 1, blobs_per_query: int = 0,
-                  strict_response_validation: bool = False, cmd_index=None,
-                  error_handler: Optional[Callable] = None) -> Tuple[int, CommandResponses, Blobs]:
-    """
-    Execute a batch of queries, doing useful logging around it.
-    Calls the response handler if provided.
+@dataclass
+class QueryBatch:
+    """Input boundaries and results for a single parallel request."""
+    inputs: list[QueryInput]
+    set_index: Optional[int] = None
+    failed: set[int] = field(default_factory=set)
+    rejected_input: Optional[int] = None
+    succeeded_commands: int = 0
+    objects_existed: int = 0
 
-    This should be used (without the parallel machinery) instead of
-    Connector.query to keep the response handling consistent, better logging, etc.
 
-    Args:
-        client (Connector): The database connector.
-        query (Commands): List of commands to execute.
-        blobs (Blobs, optional): List of blobs to send.
-        success_statuses (list[int], optional): The list of success statuses. Defaults to [0].
-        response_handler (Callable, optional): The response handler. Defaults to None.
-        commands_per_query (int, optional): The number of commands per query. Defaults to 1.
-        blobs_per_query (int, optional): The number of blobs per query. Defaults to 0.
-        strict_response_validation (bool, optional): Whether to strictly validate the response. Defaults to False.
-        cmd_index (int, optional): The index of the command or batch, passed to the response handler. Defaults to None.
-        error_handler (Callable, optional): Callback invoked when the query returns an unexpected status or fails. Expected signature is `error_handler(query, response, blobs)`. Defaults to None.
+def _blob_entities(name, detail):
+    # Empty frame selections have zero-length entity ranges but no blobs_start.
+    if "blobs_start" in detail or (
+            name in ("FindVideo", "FindClip") and detail.get("returned") == 0):
+        return detail.get("entities")
+    return None
 
-    Returns:
-        int: The result code.
-            - 0 : if all commands succeeded
-            - 1 : if there was -1 in the response
-            - 2 : For any other code.
-        CommandResponses: The response.
-        Blobs: The blobs.
-    """
-    result = 0
-    logger.debug(f"Query={query}")
-    r, b = client.query(query, blobs)
 
-    if logger.isEnabledFor(logging.DEBUG):
-        logger.debug(f"Response={censor_tokens(r)}")
+def response_blob_offsets(request, response, output, set_index=None, *, allow_missing=False):
+    """Validate the complete response and return its command-to-blob boundaries."""
+    def invalid(message):
+        return QueryError({"info": message}, item=request, set_index=set_index)
 
-    if client.last_query_ok():
-        if response_handler is not None:
-            try:
-                map_response_to_handler(response_handler,
-                                        query, blobs, r, b, commands_per_query, blobs_per_query,
-                                        cmd_index)
-            except Exception as e:
-                logger.exception(e)
-                if strict_response_validation:
-                    raise
-    else:
-        # Transaction failed entirely.
-        num_commands = len(query) if isinstance(query, list) else 1
-        truncated_query = query[:2] if isinstance(
-            query, list) and num_commands > 2 else query
-        query_summary = (
-            f"{num_commands} commands (showing first 2: {truncated_query})"
-            if num_commands > 2 else str(query)
-        )
-        logger.error(
-            f"Failed query = {query_summary} with response = {censor_tokens(r)}")
-        result = 1
-
-    statuses = {}
-    if isinstance(r, dict):
-        statuses[r['status']] = [r]
-    elif isinstance(r, list):
-        # add each result to a list of the responses, keyed by the response
-        # code.
-        [statuses.setdefault(result[cmd]['status'], []).append(result)
-         for result in r for cmd in result]
-    else:
-        logger.error("Response in unexpected format")
-        result = 1
-
-    # last_query_ok means result status >= 0
-    if result != 1:
-        warnings_count = 0
-        for status, results in statuses.items():
-            if status not in success_statuses:
-                warnings_count += len(results)
-        if warnings_count != 0:
-            logger.warning(
-                f"Encountered {warnings_count} partial errors. "
-                "Use error_handler or inspect response for details."
-            )
-            result = 2
-
-    if result != 0 and error_handler is not None:
+    query = request.query
+    if not isinstance(response, list):
+        raise invalid("Expected a query response array.")
+    if not isinstance(query, (list, tuple)) or len(response) != len(query):
+        raise invalid(
+            "The number of command results does not match the request.")
+    offsets = [0]
+    for index, (command, entry) in enumerate(zip(query, response)):
         try:
-            error_handler(query, r, blobs)
-        except Exception as e:
-            logger.exception(e)
-            if strict_response_validation:
-                raise
+            name, detail = command_result(entry, index)
+        except ValueError as exc:
+            raise invalid(str(exc)) from exc
+        if not isinstance(command, dict) or command.keys() != entry.keys():
+            raise invalid(f"Unexpected command result at index {index}.")
+        if detail is None:
+            if not allow_missing:
+                raise invalid(f"Missing result at index {index}.")
+            offsets.append(offsets[-1])
+            continue
+        first = stop = offsets[-1]
+        if "blobs_start" in detail:
+            start = detail["blobs_start"]
+            count = detail.get("returned")
+            if (type(start) is not int or start != first
+                    or type(count) is not int or count < 0):
+                raise invalid(f"Invalid blob range in result {index}.")
+            stop += count
+        offsets.append(stop)
+        entities = _blob_entities(name, detail)
+        if entities is None:
+            continue
+        groups = entities.values() if isinstance(entities, dict) else (entities,)
+        for rows in groups:
+            if not isinstance(rows, list):
+                raise invalid(f"Invalid entity group in result {index}.")
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise invalid(f"Invalid entity in result {index}.")
+                if "_blobs_start" in row or "_blobs_count" in row:
+                    offset = row.get("_blobs_start")
+                    count = row.get("_blobs_count")
+                    if "_blob_index" in row:
+                        raise invalid(
+                            f"Conflicting entity blob positions in result {index}.")
+                elif "_blob_index" in row:
+                    offset, count = row["_blob_index"], 1
+                else:
+                    continue
+                if (type(offset) is not int or type(count) is not int
+                        or count < 0 or offset < first or offset + count > stop):
+                    raise invalid(
+                        f"Invalid entity blob range in result {index}.")
+    if offsets[-1] != len(output):
+        raise invalid(
+            "The number of output blobs does not match the command results.")
+    return offsets
 
-    return result, r, b
+
+def response_slice(response, output, offsets, start, stop):
+    """Pair a callback's results with its blobs, preserving the raw response."""
+    first = offsets[start]
+    group = response[start:stop]
+    blobs = output[first:offsets[stop]]
+    if not first:
+        return group, blobs
+
+    def local_entity(row):
+        # Only entity metadata addresses the blob array. Properties can hold
+        # arbitrary JSON, including keys that look like metadata.
+        row = row.copy()
+        for field in ("_blob_index", "_blobs_start"):
+            if field in row:
+                row[field] -= first
+        return row
+
+    for i, entry in enumerate(group):
+        name, detail = next(iter(entry.items()))
+        entities = _blob_entities(name, detail)
+        if "blobs_start" not in detail and not entities:
+            continue
+        local = detail.copy()
+        if "blobs_start" in local:
+            local["blobs_start"] -= first
+        if entities:
+            if isinstance(entities, dict):
+                local["entities"] = {key: [local_entity(row) for row in rows]
+                                     for key, rows in entities.items()}
+            else:
+                local["entities"] = [local_entity(row) for row in entities]
+        group[i] = {name: local}
+    return group, blobs
 
 
-def map_response_to_handler(handler, query, query_blobs,  response, response_blobs,
-                            commands_per_query, blobs_per_query, cmd_index_offset):
-    # We could potentially always call this handler function
-    # and let the user deal with the error cases.
-    blobs_returned = 0
-    is_list = isinstance(response, list)
-    limit = len(response) if is_list else len(query)
-    for i in range(math.ceil(limit / commands_per_query)):
-        start = i * commands_per_query
-        end = min(start + commands_per_query, limit)
-        blobs_start = i * blobs_per_query
-        blobs_end = blobs_start + blobs_per_query
+def invoke_callback(strict, handler, *args):
+    if handler is None:
+        return
+    try:
+        handler(*args)
+    except Exception:
+        logger.exception("Query callback failed")
+        if strict:
+            raise
 
-        b_count = 0
-        if is_list:
-            for req, resp in zip(query[start:end], response[start:end]):
-                for k in req:
-                    blob_returning_commands = ["FindImage", "FindBlob", "FindVideo",
-                                               "FindDescriptor", "FindBoundingBox"]
-                    if k in blob_returning_commands and "blobs" in req[k] and req[k]["blobs"]:
-                        count = resp[k]["returned"]
-                        b_count += count
 
-        # The returned blobs need to be sliced to match the
-        # returned entities per command in query.
-        handler(
-            query[start:end],
-            query_blobs[blobs_start:blobs_end],
-            response[start:end] if is_list else response,
-            response_blobs[blobs_returned:blobs_returned + b_count] if
-            len(response_blobs) >= blobs_returned + b_count else None,
-            None if cmd_index_offset is None else cmd_index_offset + i)
-        blobs_returned += b_count
+def execute_query(client: Connector, query: Commands, blobs: Optional[Blobs] = None,
+                  success_statuses=(0,), response_handler: Optional[Callable] = None,
+                  strict_response_validation: bool = False,
+                  error_handler: Optional[Callable[[QueryError], None]] = None, *,
+                  batch: Optional[QueryBatch] = None,
+                  raise_on_error: bool = False) -> Tuple[int, CommandResponses, Blobs]:
+    """Execute one request, returning its result code, response and output blobs.
+
+    The result is 0 for accepted command statuses, 1 for a request error and
+    2 for an array containing unexpected command statuses. A result code
+    alone cannot tell you whether a write was saved.
+
+    The error handler receives one QueryError per failure. The response
+    handler receives the commands, input blobs, responses, output blobs and
+    input index for each returned group. Parallel callers pass the original
+    inputs so callbacks keep their positions even after filtering.
+    """
+    if blobs is None:
+        blobs = []
+    request_payload = query
+    if isinstance(query, str):
+        try:
+            query = json.loads(query)
+        except ValueError:
+            query = []
+    request = QueryInput(None, query, blobs)
+    if batch is None:
+        batch = QueryBatch([request])
+    set_index = batch.set_index
+
+    def report(error):
+        logger.error("%s", error)
+        invoke_callback(strict_response_validation, error_handler, error)
+        if raise_on_error:
+            raise error
+
+    try:
+        response, output = client.query(request_payload, blobs)
+    except QueryError as error:
+        batch.failed.update(item.index for item in batch.inputs)
+        if error.query is None:
+            error.query, error.blobs = request.query, request.blobs
+        error.set_index = set_index
+        report(error)
+        raise
+    except OSError as exc:
+        batch.failed.update(item.index for item in batch.inputs)
+        error = QueryError(
+            {"info": "The database response was lost. Check your changes before retrying."},
+            item=request, set_index=set_index)
+        error.__cause__ = exc
+        report(error)
+        raise
+
+    header = getattr(response, "header", None)
+    failed = header is not None and header["status"] != 200
+    try:
+        if not failed or response or output:
+            offsets = response_blob_offsets(request, response, output, set_index,
+                                            allow_missing=failed)
+    except QueryError as error:
+        batch.failed.update(item.index for item in batch.inputs)
+        report(error)
+        return 1, response, output
+
+    if failed:
+        batch.failed.update(item.index for item in batch.inputs)
+        errors = QueryError.request_errors(
+            response, request, batch.inputs, set_index)
+        # Never replay a committed write or an ambiguous rejection.
+        eligible = {"invalid_command": (422, -1), "unexpected_count": (409, 3),
+                    "schema_error": (422, 5)}
+        if (len(errors) == 1 and errors[0].command_index is not None
+                and header["outcome"] in ("rejected", "rolled_back")
+                and eligible.get(header["code"]) == (header["status"], errors[0].status)
+                and errors[0].response.keys() == {"status", "info"}):
+            batch.rejected_input = errors[0].input_index
+        for error in errors:
+            report(error)
+        return 1, response, output
+
+    result = 0
+    start = 0
+    for item in batch.inputs:
+        stop = start + len(item.query)
+        for index in range(start, stop):
+            entry = response[index]
+            detail = next(iter(entry.values()))
+            status = detail["status"]
+            if is_error_status(status) or status not in success_statuses:
+                result = 2
+                batch.failed.add(item.index)
+                error = QueryError(detail, command_index=index, item=item,
+                                   input_command_index=index - start, set_index=set_index)
+                report(error.with_header(header) if header else error)
+            else:
+                batch.succeeded_commands += 1
+            batch.objects_existed += status == 2
+
+        if start < stop and response_handler is not None:
+            group, blobs = response_slice(
+                response, output, offsets, start, stop)
+            invoke_callback(strict_response_validation, response_handler,
+                            item.query, item.blobs, group, blobs, item.index)
+        start = stop
+
+    return result, response, output
 
 
 def issue_deprecation_warning(old_name, new_name):

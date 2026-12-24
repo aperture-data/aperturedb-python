@@ -1,7 +1,7 @@
 """Exercise published generator examples without importing/downloading ML data."""
 import ast
 from contextlib import contextmanager
-import json
+import runpy
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -9,7 +9,11 @@ from typing import List, Tuple
 import unittest
 from unittest.mock import patch
 
-from aperturedb.ServerCompatibility import hello_version
+from aperturedb.QueryError import QueryError
+from aperturedb.Subscriptable import Subscriptable
+from aperturedb.types import QueryResults
+
+OK = {"version": 3, "status": 200, "outcome": "applied"}
 
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 
@@ -24,8 +28,8 @@ def definitions(name, wanted, namespace):
 
 
 def generator(name, class_name):
-    namespace = dict(negotiated_hello_version=hello_version, List=List, Tuple=Tuple,
-                     PyTorchData=object, TensorFlowData=object, KaggleData=object,
+    namespace = dict(List=List, Tuple=Tuple,
+                     PyTorchData=Subscriptable, TensorFlowData=Subscriptable, KaggleData=Subscriptable,
                      pd=SimpleNamespace(DataFrame=object),
                      image_to_bytes=lambda _: b'image', np_arr_img_to_bytes=lambda _: b'image',
                      polygonFromMask=lambda _: [[0, 0, 3, 0, 3, 4, 0, 4]])
@@ -37,24 +41,22 @@ def generator(name, class_name):
 
 class ExampleCompatibilityTests(unittest.TestCase):
     def check_classes(self, data, expected):
-        for version in (1, 2):
-            data.configure_server(SimpleNamespace(hello_version=version))
-            query, blobs = data.generate_query(0)
-            self.assertEqual(blobs, [b'image'])
-            seen = set()
-            for command in query:
-                name, parameters = next(iter(command.items()))
-                if name in expected:
-                    seen.add(name)
-                    if version == 2:
-                        self.assertEqual(parameters['class'], expected[name])
-                    else:
-                        self.assertNotIn('class', parameters)
-            self.assertEqual(seen, set(expected))
-        data.set_hello_version(2)
-        self.assertEqual(data.hello_version, 2)
-        with self.assertRaises(ValueError):
-            data.configure_server(hello_version=3)
+        query, blobs = data.generate_query(0)
+        self.assertEqual(blobs, [b'image'])
+        seen = set()
+        for command in query:
+            name, parameters = next(iter(command.items()))
+            if name in expected:
+                seen.add(name)
+                self.assertEqual(parameters['class'], expected[name])
+        self.assertEqual(seen, set(expected))
+        legacy = data._for_client(SimpleNamespace(protocol_version=1))
+        commands, blobs = legacy.generate_query(0)
+        self.assertEqual(blobs, [b'image'])
+        for command in commands:
+            name, parameters = next(iter(command.items()))
+            if name in expected:
+                self.assertNotIn('class', parameters)
 
     def test_coco_image_box_polygon_classes(self):
         data = generator('CocoDataPyTorch.py', 'CocoDataPyTorch')
@@ -89,25 +91,12 @@ class ExampleCompatibilityTests(unittest.TestCase):
         data.train_len = 1
         self.check_classes(data, {'AddImage': 'Cifar10Image'})
 
-    def test_model_example_binds_query_generation_to_client(self):
-        tree = ast.parse(
-            (EXAMPLES / 'loading_with_models/add_video_model.py').read_text())
-        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-                 and isinstance(node.func, ast.Name) and node.func.id == 'generate_add_query']
-        self.assertEqual(len(calls), 2)
-        self.assertTrue(
-            all(any(keyword.arg == 'client' for keyword in call.keywords) for call in calls))
-
     def test_http_example_uses_typed_classes_and_publishes_only_complete_downloads(self):
-        namespace = definitions('rest_api/rest_api.py', {'add_image', 'download_image'},
-                                dict(Path=Path, tempfile=tempfile, json=json))
+        namespace = runpy.run_path(str(EXAMPLES / 'rest_api/rest_api.py'))
 
         class Client:
-            def __init__(self, version, fail=False):
-                self.hello_version, self.fail, self.calls = version, fail, []
-
-            def check_status(self, _):
-                return 0
+            def __init__(self, fail=False):
+                self.fail, self.calls = fail, []
 
             def query(self, commands, blobs):
                 self.calls.append((commands, blobs))
@@ -121,23 +110,89 @@ class ExampleCompatibilityTests(unittest.TestCase):
                     yield SimpleNamespace(iter_chunks=lambda: iter([b'raw', b'image']))
                     if self.fail:
                         raise ConnectionError('Missing closing MIME boundary')
-                yield SimpleNamespace(json=[{'FindImage': {'status': 0}}], blobs=blobs())
+                yield SimpleNamespace(header=OK, json=[{'FindImage': {'status': 0}}], blobs=blobs())
 
-        for version in (1, 2):
-            with tempfile.TemporaryDirectory() as root, patch('builtins.print'):
-                root = Path(root)
-                source = root / 'source.png'
-                source.write_bytes(b'image')
-                client = Client(version)
-                namespace['add_image'](
-                    client, source, 'id', 'RestExampleImage')
-                add = client.calls[-1][0][0]['AddImage']
-                self.assertEqual('class' in add, version == 2)
-                paths = namespace['download_image'](
-                    client, 'id', 'RestExampleImage', root / 'out')
-                self.assertEqual(paths[0].read_bytes(), b'rawimage')
-                failing = Client(version, fail=True)
-                with self.assertRaises(ConnectionError):
+        with tempfile.TemporaryDirectory() as root, patch('builtins.print'):
+            root = Path(root)
+            source = root / 'source.png'
+            source.write_bytes(b'image')
+            client = Client()
+            namespace['add_image'](
+                client, source, 'id', 'RestExampleImage')
+            add = client.calls[-1][0][0]['AddImage']
+            self.assertEqual(add['class'], 'RestExampleImage')
+            paths = namespace['download_image'](
+                client, 'id', 'RestExampleImage', root / 'out')
+            find = client.calls[-1][0][0]['FindImage']
+            self.assertEqual(find['with_class'], 'RestExampleImage')
+            self.assertEqual(paths[0].read_bytes(), b'rawimage')
+            failing = Client(fail=True)
+            with self.assertRaises(ConnectionError):
+                namespace['download_image'](
+                    failing, 'id', 'RestExampleImage', root / 'failed')
+            self.assertEqual(list((root / 'failed').iterdir()), [])
+
+    def test_http_example_does_not_publish_failed_results(self):
+        namespace = runpy.run_path(str(EXAMPLES / 'rest_api/rest_api.py'))
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'source.png'
+            source.write_bytes(b'image')
+            target = Path(directory) / 'out'
+            for status in (-1, 3, 4, 5):
+                detail = {'status': status,
+                          'info': 'Cannot return the result.'}
+                client = SimpleNamespace(
+                    query=lambda q, b: ([{'AddImage': detail}], []))
+                with self.assertRaises(QueryError) as failure:
+                    namespace['add_image'](
+                        client, source, 'id', 'RestExampleImage')
+                self.assertEqual(failure.exception.command_index, 0)
+                self.assertEqual(failure.exception.status, status)
+
+                @contextmanager
+                def stream(commands):
+                    yield SimpleNamespace(header=OK, json=[{'FindImage': detail}], blobs=None)
+
+                client.query_stream = stream
+                with self.assertRaises(QueryError) as failure:
                     namespace['download_image'](
-                        failing, 'id', 'RestExampleImage', root / 'failed')
-                self.assertEqual(list((root / 'failed').iterdir()), [])
+                        client, 'id', 'RestExampleImage', target)
+                self.assertEqual(failure.exception.command_index, 0)
+                self.assertEqual(failure.exception.status, status)
+                self.assertEqual(failure.exception.query_status, 200)
+                self.assertEqual(failure.exception.outcome, "applied")
+                self.assertEqual(list(target.iterdir()), [])
+
+    def test_http_example_preserves_unattributed_request_errors(self):
+        namespace = runpy.run_path(str(EXAMPLES / 'rest_api/rest_api.py'))
+
+        @contextmanager
+        def stream(commands):
+            header = {"version": 3, "status": 500, "outcome": "unknown",
+                      "code": "write_unconfirmed"}
+            yield SimpleNamespace(header=header, json=QueryResults([], header), blobs=None)
+
+        client = SimpleNamespace(query_stream=stream)
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(QueryError) as failure:
+            namespace['download_image'](
+                client, 'id', 'RestExampleImage', directory)
+        self.assertIsNone(failure.exception.command_index)
+        self.assertEqual(failure.exception.code, 'write_unconfirmed')
+
+    def test_stream_rejects_malformed_error_before_saving(self):
+        namespace = runpy.run_path(str(EXAMPLES / 'rest_api/rest_api.py'))
+
+        @contextmanager
+        def stream(commands):
+            yield SimpleNamespace(header=OK, json=[{'FindImage': {
+                'status': 4, 'info': ' '
+            }}], blobs=None)
+
+        client = SimpleNamespace(query_stream=stream)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(QueryError) as failure:
+                namespace['download_image'](
+                    client, 'id', 'RestExampleImage', directory)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertIsNone(failure.exception.command_index)
+        self.assertIsNone(failure.exception.status)

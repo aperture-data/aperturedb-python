@@ -79,9 +79,6 @@ class SingleEntityUpdateDataCSV(CSVParser.CSVParser):
             self.entity_selection = entity_class
         self.keys_set = False
         super().__init__(filename, **kwargs)
-        # We do not expect a blob in either query, if a subclass adds blob, the first query will need a blob.
-        self.blobs_per_query = [0, 0]
-        self.commands_per_query = [1, 1]
         self._setupkeys()
 
     def _setupkeys(self):
@@ -144,8 +141,6 @@ class EntityUpdatDataCSV(SingleEntityUpdateDataCSV):
     def __init__(self, entity_type, filename, df=None, use_dask=False):
         super().__init__("Entity", filename, df, use_dask)
         self.entity_type = entity_type
-        # Add had blob and update has blob.
-        self.blobs_per_query = [0, 0]
 
     def modify_item(self, query_set, idx):
         query_set[0]["AddEntity"]["class"] = self.entity_type

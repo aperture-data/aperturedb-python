@@ -41,17 +41,19 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
 
     def get_existing_indices(self) -> dict:
         """
-        Returns the existing ordered indexes, as used for constraint lookups.
+        Returns the active ordered indexes used for constraint lookups.
 
         Returns:
             dict: A dictionary of the form ``{"entity": {"class_name": {"property_name"}}}``.
-            For connection indexes on server 1.0, the keys under ``"connection"`` are tuples
+            For 1.0 connection indexes, the keys under ``"connection"`` are tuples
             containing the connection class, source type and class, and destination type
-            and class, in that order. On server 0.20, the key is the connection class name.
+            and class, in that order. On 0.20 the key is the connection class name.
         """
 
         indexes = {}
         for index in self.utils.get_indexes(kind="ordered"):
+            if index.get("disabled"):
+                continue
             target = index["target"]
             if isinstance(target, dict):
                 classes = index["class"]
@@ -78,43 +80,48 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
             "entity": {
                 "class_name": ["property_name"]
             },
-        }
-
-        or
-
-        {
-            "connection": {
-                "class_name": ["property_name"]
-            },
+            "commands": [
+                {"CreateIndex": {...}}
+            ],
         }
         ```
+
+        Generators return connection indexes as ``CreateIndex`` commands.
+        On server 1.0 they include both endpoint classes. Ordered indexes specified only by
+        target, class, property and kind are automatic constraint indexes.
+        Existing definitions stay disabled during ingestion if requested.
+        Commands with explicit options are sent unchanged.
 
         Args:
             generator (Subscriptable): The Subscriptable object that is being ingested
         """
         if hasattr(generator, "get_indices"):
             indices_needed = generator.get_indices()
-            # Typed connection indexes include both endpoint classes. They
-            # cannot be represented by a legacy, globally scoped class key.
-            commands = indices_needed.get("commands", [])
+            if indices_needed.get("connection"):
+                raise ValueError(
+                    "Return connection indexes as CreateIndex commands under 'commands'")
+            commands = []
+            for command in indices_needed.get("commands", []):
+                index = command.get("CreateIndex")
+                if (index and index.get("kind") == "ordered" and
+                        index.keys() == {"target", "class", "property", "kind"} and
+                        self.utils._has_index(index["target"], index["class"], index["property"],
+                                              index["kind"], include_disabled=True)):
+                    continue
+                commands.append(command)
             if commands:
                 self.utils.execute(commands)
 
             # Create indexes for entities
-            for entity_class in indices_needed.get("entity", {}):
-                for property_name in indices_needed["entity"].get(entity_class, []):
-                    if not self.utils.create_entity_index(entity_class, property_name):
+            for entity_class, properties in indices_needed.get("entity", {}).items():
+                for property_name in properties:
+                    if not self.utils._create_index("entity", entity_class, property_name,
+                                                    preserve_disabled=True):
                         logger.warning(
                             f"Failed to create index for {entity_class}.{property_name}")
 
-            # Create indexes for connections
-            for connection_class in indices_needed.get("connection", {}):
-                for property_name in indices_needed["connection"].get(connection_class, []):
-                    if not self.utils.create_connection_index(connection_class, property_name):
-                        logger.warning(
-                            f"Failed to create index for {connection_class}.{property_name}")
-
-    def ingest(self, generator: Subscriptable, batchsize: int = 1, numthreads: int = 4, stats: bool = False, transformers: list = None) -> None:
+    def ingest(self, generator: Subscriptable, batchsize: int = 1, numthreads: int = 4, stats: bool = False,
+               transformers: list = None, retry_failed_batches: bool = False) -> None:
         """
         **Method to ingest data into the database**
 
@@ -123,13 +130,16 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
             batchsize (int, optional): The size of batch to be used. Defaults to 1.
             numthreads (int, optional): Number of workers to create. Defaults to 4.
             stats (bool, optional): If stats need to be presented, realtime. Defaults to False.
+            retry_failed_batches (bool, optional): Retry independent inputs after a confirmed
+                rejection, omitting the input with the failing command. Disabled by default.
+                Unsupported with Dask.
             transformers (list, optional): A Transformer class, a callable, or a list of Transformer classes/callables to apply to the data. Defaults to None.
         """
         logger.info(
             f"Starting ingestion with batchsize={batchsize}, numthreads={numthreads}")
 
         self.query(generator, batchsize, numthreads,
-                   stats, transformers=transformers)
+                   stats, transformers=transformers, retry_failed_batches=retry_failed_batches)
 
     def print_stats(self) -> None:
 
@@ -166,8 +176,10 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
                 print(f"Total errors encountered: {self.error_counter}")
                 print(f"Errors (%): {err_perc}")
 
-            # TODO this does not take into account that the last
-            # batch may be smaller than batchsize
-            print(f"Total inserted elements: {succeeded_queries}")
-            print(f"Total successful commands: {succeeded_commands}")
+            if self.dry_run:
+                print(f"Total validated inputs: {succeeded_queries}")
+                print(f"Total validated commands: {succeeded_commands}")
+            else:
+                print(f"Total successful inputs: {succeeded_queries}")
+                print(f"Total successful commands: {succeeded_commands}")
         print("=================================================")

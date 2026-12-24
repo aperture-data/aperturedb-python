@@ -6,15 +6,15 @@ from aperturedb.Query import QueryBuilder
 from aperturedb.Constraints import predicate, to_expression
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.DescriptorEngines import engines_object
-from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_KINDS, connection_selector, hello_version,
-                                            schema_for_display, typed_server, vector_index_commands)
+from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_KINDS, connection_selector,
+                                            descriptor_selector, descriptor_set_indexes, is_legacy,
+                                            schema_for_display, vector_index_commands)
 from tqdm import tqdm
 from aperturedb.Connector import Connector
 import logging
 import json
 from html import escape
 from typing import List, Optional, Dict, Set, Tuple
-from aperturedb.LoggingUtils import censor_tokens
 
 HAS_GRAPHVIZ = True
 try:
@@ -31,20 +31,17 @@ except:
 
 logger = logging.getLogger(__name__)
 
-# Indexes the server creates itself and does not allow removing.
-BUILTIN_INDEXES = {("entity", "_DescriptorSet", "_name", "ordered"),
-                   ("entity", "_Descriptor", "_set_name", "ordered"),
-                   ("entity", "_Descriptor", "_create_txn", "ordered")}
-
-DESCRIPTOR_CLASS = "_Descriptor"
-DESCRIPTOR_CONNECTION_CLASS = "_DescriptorSetToDescriptor"
 DEFAULT_METADATA_BATCH_SIZE = 100_000
 
+# These ordered indexes are owned by the 0.20 descriptor manager.
+DESCRIPTOR_INDEXES = {("_DescriptorSet", "_name"), ("_Descriptor", "_set_name"),
+                      ("_Descriptor", "_create_txn")}
 
-def _is_builtin_index(index: dict) -> bool:
-    if isinstance(index["target"], dict):
-        return False
-    return (index["target"], index["class"], index["property"], index["kind"]) in BUILTIN_INDEXES
+# Use text symbols supported by common Graphviz fonts.
+TYPE_SYMBOLS = {
+    "entity": "◆", "connection": "⟶", "image": "▣", "video": "▶", "clip": "✂",
+    "frame": "▭", "blob": "▤", "descriptor": "◉", "bounding_box": "⬚", "polygon": "⬠",
+}
 
 
 def _index_command_selector(index):
@@ -86,22 +83,15 @@ class Utils(object):
             result: The result of the query.
             blobs: The blobs returned by the query.
         """
-        try:
-            rc, r, b = execute_query(self.client,
-                                     query, blobs, success_statuses=success_statuses)
-        except BaseException as e:
-            logger.error(self.client.get_last_response_str())
-            raise e
-
-        if rc != 0:
-            raise Exception(f"query failed with result {rc}")
-
-        return r, b
+        _, response, output = execute_query(
+            self.client, query, blobs, success_statuses=success_statuses,
+            raise_on_error=True)
+        return response, output
 
     def status(self):
         """
         Executes a `GetStatus` query.
-        See [GetStatus](/query_language/Reference/db_commands/GetStatus) in the ApertureDB documentation for more information.
+        See [GetStatus](/query-reference/commands/database/GetStatus) in the ApertureDB documentation for more information.
         """
 
         q = [{"GetStatus": {}}]
@@ -123,7 +113,7 @@ class Utils(object):
     def get_schema(self, refresh=False):
         """
         Get the schema of the database.
-        See [GetSchema](/query_language/Reference/db_commands/GetSchema) in the ApertureDB documentation for more information.
+        See [GetSchema](/query-reference/commands/database/GetSchema) in the ApertureDB documentation for more information.
         """
 
         if refresh:
@@ -197,12 +187,12 @@ class Utils(object):
         # of a kind reports that section as null.
         entities = (r.get('entities') or {}).get('classes') or {}
         connections = (r.get('connections') or {}).get('classes') or {}
-        typed_graph = isinstance(r.get("nodes"), list)
-        node_ids = {name: f"node{index}" if typed_graph else name
+        # Typed class names contain colons, so the graph uses generated IDs.
+        node_ids = {name: f"node{index}"
                     for index, name in enumerate(entities)}
         rows = [(name, row) for name, records in connections.items()
                 for row in self._normalize_class_data(records)]
-        ports = {id(row): f"connection{index}" if typed_graph else name
+        ports = {id(row): f"connection{index}"
                  for index, (name, row) in enumerate(rows)}
 
         indexed_lookup = self._indexed_lookup()
@@ -210,9 +200,10 @@ class Utils(object):
         for entity, data in entities.items():
             matched = data["matched"]
             properties = data["properties"] or {}
+            symbol = TYPE_SYMBOLS.get(data.get("_target", "entity"), "")
             table = f'''<
             <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0">
-            <TR><TD BGCOLOR="{colors["entity_background"]}" COLSPAN="3"><FONT COLOR="{colors["entity_foreground"]}"><B>{escape(entity)}</B> ({matched:,})</FONT></TD></TR>
+            <TR><TD BGCOLOR="{colors["entity_background"]}" COLSPAN="3"><FONT COLOR="{colors["entity_foreground"]}">{symbol} <B>{escape(entity)}</B> ({matched:,})</FONT></TD></TR>
             '''
             for prop, value in properties.items():
                 matched, indexed, typ = self._property_info(value)
@@ -241,8 +232,9 @@ class Utils(object):
                         table += (
                             '<TR><TD BGCOLOR="{}" COLSPAN="3" '
                             'PORT="{}"><FONT COLOR="{}">'
-                            '<B>{}</B> ({:,})</FONT></TD></TR>'
-                        ).format(c_bg, ports[id(data)], c_fg, escape(connection), matched)
+                            '{} <B>{}</B> ({:,})</FONT></TD></TR>'
+                        ).format(c_bg, ports[id(data)], c_fg,
+                                 TYPE_SYMBOLS["connection"], escape(connection), matched)
                         if properties:
                             for prop, value in properties.items():
                                 matched, indexed, typ = self._property_info(
@@ -315,7 +307,7 @@ class Utils(object):
             nonlocal indexed
             if indexed is None:
                 indexed = {identity(index["target"], index["class"], index["property"])
-                           for index in self.get_indexes()}
+                           for index in self.get_indexes() if not index.get("disabled")}
             return identity(target, class_name, property_key) in indexed
 
         return lookup
@@ -324,7 +316,12 @@ class Utils(object):
 
         total_elements = object["matched"]
 
-        print(f"{name.ljust(20)}")
+        symbol = TYPE_SYMBOLS.get(object.get("_target", target))
+        heading = name.ljust(20)
+        try:
+            print(f"{symbol} {heading}" if symbol else heading)
+        except UnicodeEncodeError:
+            print(heading)
         if "src" in object:
             print(f"  {object['src']} ====> {object['dst']}")
 
@@ -380,7 +377,7 @@ class Utils(object):
         """
         Print a summary of the database.
 
-        This is essentially a call to [GetSchema](/query_language/Reference/db_commands/GetSchema), with the results formatted in a more human-readable way.
+        This is essentially a call to [GetSchema](/query-reference/commands/database/GetSchema), with the results formatted in a more human-readable way.
         """
         r = schema_for_display(self.get_schema())
         s = json.loads(self.status())[0]["GetStatus"]
@@ -434,7 +431,7 @@ class Utils(object):
 
     def _index_selector(self, target, class_name):
         if (isinstance(class_name, str) and ":" in class_name and
-                not isinstance(target, dict) and target != "connection" and typed_server(self.client)):
+                not isinstance(target, dict) and target != "connection" and not is_legacy(self.client)):
             object_type, application_class = class_name.split(":", 1)
             targets = set(OBJECT_TYPES.values()) - {"connection"}
             if object_type in targets:
@@ -444,18 +441,20 @@ class Utils(object):
                 target, class_name = object_type, application_class
         return target, class_name
 
-    def _has_index(self, target, class_name, property_key, kind) -> bool:
+    def _has_index(self, target, class_name, property_key, kind, *,
+                   include_disabled=False) -> bool:
         try:
-            return bool(self.get_indexes(target, class_name, property_key, kind))
+            return any(include_disabled or not index.get("disabled")
+                       for index in self.get_indexes(target, class_name, property_key, kind))
         except Exception:
             return False
 
-    def _create_index(self, target, class_name, property_key, kind="ordered"):
+    def _create_index(self, target, class_name, property_key, kind="ordered", *,
+                      preserve_disabled=False):
         target, class_name = self._index_selector(target, class_name)
 
-        # Servers from 0.19.13 reject creating an existing index instead of returning
-        # status 2, so an index that is already in place counts as created.
-        if self._has_index(target, class_name, property_key, kind):
+        if self._has_index(target, class_name, property_key, kind,
+                           include_disabled=preserve_disabled):
             return True
 
         q = [{
@@ -469,9 +468,10 @@ class Utils(object):
 
         try:
             self.execute(q, success_statuses=[0, 2])
-        except:
+        except Exception:
             # Another client may have created it since the check above.
-            return self._has_index(target, class_name, property_key, kind)
+            return self._has_index(target, class_name, property_key, kind,
+                                   include_disabled=preserve_disabled)
 
         return True
 
@@ -497,7 +497,7 @@ class Utils(object):
     def create_entity_index(self, class_name, property_key, property_type=None):
         """
         Create an index for an entity class.
-        See [CreateIndex](/query_language/Reference/db_commands/CreateIndex) in the ApertureDB documentation for more information.
+        See [CreateIndex](/query-reference/commands/indexes/CreateIndex) in the ApertureDB documentation for more information.
         """
 
         if property_type is not None:
@@ -510,10 +510,10 @@ class Utils(object):
     def create_connection_index(self, class_name: str | dict, property_key, property_type=None,
                                 *, target: dict | None = None):
         """
-        Create an index for a connection class. On server 1.0, pass a class_name
-        dictionary with src, connection and dst names and a target dictionary
-        with src and dst types. On server 0.20, pass the connection class name.
-        See [CreateIndex](/query_language/Reference/db_commands/CreateIndex) in the ApertureDB documentation for more information.
+        Create an index for a connection class. On 0.20 pass the class name.
+        On 1.0 pass a class_name dictionary with src, connection and dst names
+        and a target dictionary with src and dst types.
+        See [CreateIndex](/query-reference/commands/indexes/CreateIndex) in the ApertureDB documentation for more information.
         """
 
         if property_type is not None:
@@ -521,22 +521,19 @@ class Utils(object):
             logger.warning(f"'property_type' will be deprecated in the future")
             logger.warning(f"Please remove 'property_type' parameter")
 
-        if typed_server(self.client):
-            selector = connection_selector(class_name, target)
-            try:
-                self.execute([{"CreateIndex": {**selector, "property": property_key,
-                                               "kind": "ordered"}}], success_statuses=[0, 2])
-                return True
-            except Exception:
-                return bool(self.get_indexes(selector["target"], selector["class"], property_key, "ordered"))
-        if target is not None or not isinstance(class_name, str):
-            raise ValueError("Server 0.20 requires a connection class name")
-        return self._create_index("connection", class_name, property_key)
+        selector = connection_selector(
+            class_name, target, legacy=is_legacy(self.client))
+        try:
+            self.execute([{"CreateIndex": {**selector, "property": property_key,
+                                           "kind": "ordered"}}], success_statuses=[0, 2])
+            return True
+        except Exception:
+            return self._has_index(selector["target"], selector["class"], property_key, "ordered")
 
     def remove_entity_index(self, class_name, property_key):
         """
         Remove an index for an entity class.
-        See [RemoveIndex](/query_language/Reference/db_commands/RemoveIndex) in the ApertureDB documentation for more information.
+        See [RemoveIndex](/query-reference/commands/indexes/RemoveIndex) in the ApertureDB documentation for more information.
         """
 
         return self._remove_index("entity", class_name, property_key)
@@ -545,19 +542,16 @@ class Utils(object):
         """
         Remove an index for a connection class. Use the class_name and target
         supplied to create_connection_index.
-        See [RemoveIndex](/query_language/Reference/db_commands/RemoveIndex) in the ApertureDB documentation for more information.
+        See [RemoveIndex](/query-reference/commands/indexes/RemoveIndex) in the ApertureDB documentation for more information.
         """
-        if typed_server(self.client):
-            selector = connection_selector(class_name, target)
-            try:
-                self.execute([{"RemoveIndex": {**selector, "property": property_key,
-                                               "kind": "ordered"}}], success_statuses=[0, 2])
-                return True
-            except Exception:
-                return False
-        if target is not None or not isinstance(class_name, str):
-            raise ValueError("Server 0.20 requires a connection class name")
-        return self._remove_index("connection", class_name, property_key)
+        selector = connection_selector(
+            class_name, target, legacy=is_legacy(self.client))
+        try:
+            self.execute([{"RemoveIndex": {**selector, "property": property_key,
+                                           "kind": "ordered"}}], success_statuses=[0, 2])
+            return True
+        except Exception:
+            return False
 
     def count_images(self, constraints={}) -> int:
         """
@@ -685,8 +679,8 @@ class Utils(object):
             configured = engines if isinstance(engines, dict) else engines_object(
                 engines or ["HNSW"])
         try:
-            query = vector_index_commands(hello_version(self.client), class_name,
-                                          dimensions, metric, configured, metadata)
+            query = vector_index_commands(class_name, dimensions, metric,
+                                          configured, metadata, legacy=is_legacy(self.client))
             self.execute(query, success_statuses=[0, 2])
         except Exception:
             return False
@@ -696,10 +690,11 @@ class Utils(object):
                           engine=["HNSW"],
                           properties: Optional[Dict] = None) -> bool:
         """
-        Create a descriptor search space on either supported server.
+        Create a descriptor search space: a vector index on a descriptor class.
 
-        Each engine gets an index on the named descriptor class, with
-        ``properties`` as index metadata.
+        On 0.20, engines and properties belong to the descriptor set.
+        On 1.0, each engine gets an index on the named descriptor class,
+        with ``properties`` as index metadata.
 
         Args:
             name (str): The name of the descriptor set.
@@ -712,29 +707,12 @@ class Utils(object):
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
-        if typed_server(self.client):
-            return self.create_vector_index(name, dim, metric, engine, properties)
-        query = [{
-            "AddDescriptorSet": {
-                "name":       name,
-                "dimensions": dim,
-                "metric":     metric,
-                "engines":    engines_object(engine),
-            }
-        }]
-
-        if properties is not None:
-            query[0]["AddDescriptorSet"]["properties"] = properties
-
-        try:
-            self.execute(query)
-        except:
-            return False
-
-        return True
+        return self.create_vector_index(name, dim, metric, engine, properties)
 
     def get_vector_indexes(self, class_name: Optional[str] = None) -> List[dict]:
         """Read the vector indexes on descriptor classes, one entry per index kind."""
+        if is_legacy(self.client):
+            return descriptor_set_indexes(self.client, class_name)
         return [index for index in self.get_indexes(target="descriptor", class_name=class_name,
                                                     property_key="_blob")
                 if index["kind"] in VECTOR_KINDS]
@@ -746,20 +724,11 @@ class Utils(object):
         Returns:
             count: The number of descriptor sets in the database.
         """
-        if typed_server(self.client):
-            return len(self.get_descriptorset_list())
-        q = [{
-            "FindDescriptorSet": {
-                "results": {
-                    "count": True,
-                }
-            }
-        }]
-
-        res, _ = self.execute(q)
-        total_descriptor_sets = res[0]["FindDescriptorSet"]["count"]
-
-        return total_descriptor_sets
+        if is_legacy(self.client):
+            response, _ = self.execute(
+                [{"FindDescriptorSet": {"results": {"count": True}}}])
+            return response[0]["FindDescriptorSet"]["count"]
+        return len(self.get_descriptorset_list())
 
     def get_descriptorset_list(self) -> List[str]:
         """
@@ -768,31 +737,20 @@ class Utils(object):
         Returns:
             sets (list of str): The list of descriptor sets in the database.
         """
-        if typed_server(self.client):
-            return list(dict.fromkeys(index["class"] for index in self.get_vector_indexes()))
-        q = [{
-            "FindDescriptorSet": {
-                "results": {
-                    "list": ["_name"],
-                }
-
-            }
-        }]
-
-        sets = []
-        res, _ = self.execute(q)
-        if res[0]["FindDescriptorSet"]["returned"] > 0:
-            sets = [ent["_name"]
-                    for ent in res[0]["FindDescriptorSet"]["entities"]]
-
-        return sets
+        if is_legacy(self.client):
+            response, _ = self.execute(
+                [{"FindDescriptorSet": {"results": {"list": ["_name"]}}}])
+            return [row["_name"] for row in response[0]["FindDescriptorSet"].get("entities") or []]
+        return list(dict.fromkeys(index["class"] for index in self.get_vector_indexes()))
 
     def remove_descriptorset(self, set_name: str) -> bool:
         """
         Remove a descriptor search space and its descriptors.
 
-        Atomically remove the descriptors, their class and indexes, and dependent connection
-        classes and indexes. See [descriptor indexes](/query_language/Overview/DescriptorIndexes).
+        Delete the descriptors, their connections and all indexes on those
+        classes in one transaction. If a dependency such as an aggregate or
+        a newly added index prevents class retirement, the transaction rolls
+        back. Removing an absent class succeeds.
 
         Args:
             set_name (str): The name of the descriptor set.
@@ -800,60 +758,33 @@ class Utils(object):
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
-        if typed_server(self.client):
-            try:
-                # Categories and their indexes survive deletion of their last
-                # object. Remove the dependent connection categories explicitly
-                # in the same transaction, including their scoped indexes.
-                schema = self.get_schema()
-                key = set_name.casefold()
-                if not any(node["type"] == "descriptor" and node["class"].casefold() == key
-                           for node in schema.get("nodes") or []):
-                    return True
-
-                def selected(kind, name):
-                    return kind == "descriptor" and name.casefold() == key
-
-                def touches_class(record):
-                    return any(selected(record["target"][end], record["class"][end])
-                               for end in ("src", "dst"))
-
-                edges = [edge for edge in schema.get(
-                    "edges") or [] if touches_class(edge)]
-                query = [{"DeleteDescriptor": {"with_class": set_name}}]
-                for index in self.get_indexes():
-                    node_match = isinstance(index["target"], str) and selected(
-                        index["target"], index["class"])
-                    edge_match = isinstance(
-                        index["target"], dict) and touches_class(index)
-                    if node_match or edge_match:
-                        query.append(
-                            {"RemoveIndex": _index_command_selector(index)})
-                query.extend({"RemoveClass": {"target": edge["target"], "class": edge["class"]}}
-                             for edge in edges)
-                query.append(
-                    {"RemoveClass": {"target": "descriptor", "class": set_name}})
-                self.execute(query, success_statuses=[0, 2])
-            except Exception:
-                return False
-            return True
-        q = [{
-            "FindDescriptorSet": {
-                "_ref": 1,
-                "with_name": set_name,
-
-            }
-        }, {
-            "DeleteDescriptorSet": {
-                "ref": 1
-            }
-        }]
-
         try:
-            self.execute(q)
-        except:
-            return False
+            if is_legacy(self.client):
+                self.execute(
+                    [{"DeleteDescriptorSet": {"with_name": set_name}}])
+                return True
+            key = set_name.casefold()
 
+            def selected(kind, name):
+                return kind == "descriptor" and name.casefold() == key
+
+            # The server checks retirement after all commands, so dependencies
+            # added since GetIndexes cannot leave a partially removed set.
+            query = [{"DeleteDescriptor": {
+                "with_class": set_name, "require_class_retirement": True}}]
+            for index in self.get_indexes():
+                target, name = index["target"], index["class"]
+                if isinstance(target, dict):
+                    matches = any(selected(target[end], name[end])
+                                  for end in ("src", "dst"))
+                else:
+                    matches = selected(target, name)
+                if matches:
+                    query.append(
+                        {"RemoveIndex": _index_command_selector(index)})
+            self.execute(query, success_statuses=[0, 2])
+        except Exception:
+            return False
         return True
 
     def _remove_objects(self, type, class_name, batch_size):
@@ -910,7 +841,7 @@ class Utils(object):
         """
         Remove all entities of a given class from the database.
 
-        See [DeleteEntity](/query_language/Reference/entity_commands/DeleteEntity) in the ApertureDB documentation for more information.
+        See [DeleteEntity](/query-reference/commands/entities/DeleteEntity) in the ApertureDB documentation for more information.
 
         Args:
             class_name (str): The class of the entities to remove.
@@ -948,7 +879,7 @@ class Utils(object):
         """
         Remove all connections of a given class from the database.
 
-        See [DeleteConnection](/query_language/Reference/connection_commands/DeleteConnection) in the ApertureDB documentation for more information.
+        See [DeleteConnection](/query-reference/commands/connections/DeleteConnection) in the ApertureDB documentation for more information.
 
         Args:
             class_name (str): The class of the connections to remove.
@@ -989,49 +920,12 @@ class Utils(object):
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
-        if typed_server(self.client):
-            return all(self.remove_descriptorset(name)
-                       for name in self.get_descriptorset_list())
-
-        self.print("Removing indexes...")
-
-        try:
-            indexes = self.get_indexes(
-                target="entity", class_name=DESCRIPTOR_CLASS)
-        except:
-            indexes = []
-
-        for index in indexes:
-            if not _is_builtin_index(index):
-                self._remove_index("entity", DESCRIPTOR_CLASS,
-                                   index["property"], index["kind"])
-
-        self.print("Done removing indexes.")
-
-        self.print("Removing connections...")
-        if not self.remove_connections(DESCRIPTOR_CONNECTION_CLASS):
-            print("Error removing connections.")
-            return False
-        self.print("Done removing connections.")
-
-        self.print("Removing descriptors...")
-        if not self.remove_entities(DESCRIPTOR_CLASS):
-            print("Error removing descriptors.")
-            return False
-        self.print("Done removing descriptors.")
-
-        sets = self.get_descriptorset_list()
-
-        self.print("Removing sets...")
-        for s in sets:
-            self.print("Removing {}...".format(s))
-            self.remove_descriptorset(s)
-
-        self.print("Done removing sets.")
+        return all(self.remove_descriptorset(name)
+                   for name in self.get_descriptorset_list())
 
     def get_indexed_props(self, class_name: str, type="entities") -> List[str]:
         """
-        Returns all the indexed properties for a given class.
+        Returns properties with at least one active index for a given class.
 
         Args:
             class_name (str): The class name.
@@ -1050,12 +944,8 @@ class Utils(object):
         except:
             return []
 
-        indexed_props = []
-        for index in indexes:
-            if index["property"] not in indexed_props:
-                indexed_props.append(index["property"])
-
-        return indexed_props
+        return list(dict.fromkeys(index["property"] for index in indexes
+                                  if not index.get("disabled")))
 
     def count_descriptors_in_set(self, set_name: str) -> int:
         """
@@ -1067,40 +957,16 @@ class Utils(object):
         Returns:
             total (int): The number of descriptors in the set.
         """
-        total = -1
-
-        if typed_server(self.client):
-            response, _ = self.execute([{"FindDescriptor": {
-                "with_class": set_name, "results": {"count": True}}}])
-            return response[0]["FindDescriptor"]["count"]
-        q = [{
-            "FindDescriptorSet": {
-                "_ref": 1,
-                "with_name": set_name,
-            }
-        }, {
-            "FindDescriptor": {
-                "set": set_name,
-                "is_connected_to": {
-                    "ref": 1,
-                    "connection_class": "_DescriptorSetToDescriptor"
-                },
-                "results": {
-                    "count": True
-                }
-            }
-        }]
-
-        res, _ = self.execute(q)
-        total = res[1]["FindDescriptor"]["count"]
-
-        return total
+        response, _ = self.execute([{"FindDescriptor": {
+            **descriptor_selector(set_name, legacy=is_legacy(self.client)),
+            "results": {"count": True}}}])
+        return response[0]["FindDescriptor"]["count"]
 
     def get_indexes(self, target: str | dict | None = None, class_name: str | dict | None = None,
                     property_key: Optional[str] = None, kind: Optional[str] = None) -> List[dict]:
         """
-        List index definitions, optionally filtered.
-        See [GetIndexes](/query_language/Reference/db_commands/GetIndexes) in the ApertureDB documentation for more information.
+        List active and disabled index definitions, optionally filtered.
+        See [GetIndexes](/query-reference/commands/indexes/GetIndexes) in the ApertureDB documentation for more information.
 
         Args:
             target (str or dict, optional): Object type or a connection endpoint filter
@@ -1111,10 +977,11 @@ class Utils(object):
             kind (str, optional): Index kind, such as "ordered". Defaults to all kinds.
 
         Returns:
-            indexes (List[dict]): One dict per index with "target", "class", "property", "kind" and "params".
+            indexes (List[dict]): One dict per index with "target", "class", "property",
+                "kind", "params" and the reported "disabled" state.
         """
         target, class_name = self._index_selector(target, class_name)
-        if target == "connection" and typed_server(self.client):
+        if target == "connection" and not is_legacy(self.client):
             target = {}
         if isinstance(target, dict) and isinstance(class_name, str):
             class_name = {"connection": class_name}
@@ -1142,7 +1009,7 @@ class Utils(object):
                 "property": index.get("property", index.get("property_key")),
                 "kind": index["kind"],
                 "params": index.get("params", {}),
-                **{key: index[key] for key in ("metadata", "progress")
+                **{key: index[key] for key in ("disabled", "metadata", "progress")
                    if key in index},
             } for index in indexes]
         return [{
@@ -1163,15 +1030,16 @@ class Utils(object):
         This may improve the performance of remove_all_objects.
         It may improve or degrade the performance of other operations.
 
-        Built-in indexes, which the server does not allow removing, are kept.
-
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
         def removable():
+            legacy = is_legacy(self.client)
             for index in self.get_indexes():
-                if not _is_builtin_index(index):
-                    yield _index_command_selector(index)
+                if (legacy and index["target"] == "entity" and index["kind"] == "ordered"
+                        and (index["class"], index["property"]) in DESCRIPTOR_INDEXES):
+                    continue
+                yield _index_command_selector(index)
 
         try:
             query = [{"RemoveIndex": index} for index in removable()]
@@ -1189,73 +1057,36 @@ class Utils(object):
 
     def remove_all_objects(self) -> bool:
         """
-        Remove all objects from the database.
-
-        This includes images, videos, blobs, clips, descriptor sets, descriptors, bounding boxes, polygons, frames, entities, connections, indexes and connections.
+        Remove all objects, connections and descriptor vector indexes.
+        Other index and aggregate definitions remain in the database.
 
         Returns:
             success (bool): True if the operation was successful, False otherwise.
         """
-        if typed_server(self.client):
-            try:
-                indexes = self.get_vector_indexes()
-                query = [{"DeleteConnection": {}}]
-                # Several native Delete commands require an explicit selector.
-                # This reserved ID cannot identify a stored object.
-                query.extend({"Delete" + name: {
-                    "constraints": predicate("_uniqueid", "!=", "0.0.0")
-                }} for name in (
-                    "Image", "Video", "Blob", "Clip", "BoundingBox",
-                    "Polygon", "Frame", "Descriptor", "Entity"))
-                query.extend({"RemoveIndex": {
-                    key: index[key] for key in ("target", "class", "property", "kind")
-                }} for index in indexes)
-                self.execute(query, success_statuses=[0, 2])
-                schema = self.get_schema()
-                return all(entry.get("matched", 0) == 0
-                           for section in ("nodes", "edges")
-                           for entry in schema.get(section) or [])
-            except Exception:
-                logger.exception("Could not remove all objects")
-                return False
-
-        cmd = {"constraints": predicate("_uniqueid", "!=", "0.0.0")}
-
-        transaction = [
-            {"DeleteImage": cmd},
-            {"DeleteVideo": cmd},
-            {"DeleteBlob": cmd},
-            {"DeleteClip": cmd},
-            # DeleteDescriptorSet also deletes the descriptors
-            {"DeleteDescriptorSet": cmd},
-
-            # All the following should be deleted automatically once the
-            # related objects are deleted.
-            # We keep them here until ApertureDB fully implements this.
-            {"DeleteBoundingBox": cmd},
-            {"DeletePolygon": cmd},
-            {"DeleteFrame": cmd},
-            {"DeleteEntity": cmd},
-            {"GetSchema": {"refresh": True}}
-        ]
-
         try:
-            response, _ = self.execute(transaction)
-            schema = response[-1]["GetSchema"]
-            if schema["status"] != 0 or schema["connections"] is not None or schema["entities"] is not None:
-                censored = censor_tokens(response)
-                if schema["status"] != 0:
-                    logger.error(f"status is non-zero: {censored}")
-                elif schema["connections"] is not None:
-                    logger.error(f"connections is not None: {censored}")
-                elif schema["entities"] is not None:
-                    logger.error(f"entities is not None: {censored}")
-            else:
-                return True
-        except BaseException as e:
-            logger.exception(e)
-
-        return False
+            legacy = is_legacy(self.client)
+            indexes = [] if legacy else self.get_vector_indexes()
+            # Native Delete commands require an explicit selector.
+            # This reserved ID cannot identify a stored object.
+            query = [{"Delete" + name: {
+                "constraints": predicate("_uniqueid", "!=", "0.0.0")
+            }} for name in (
+                "Connection", "Image", "Video", "Blob", "Clip", "BoundingBox",
+                "Polygon", "Frame", "DescriptorSet" if legacy else "Descriptor", "Entity")]
+            query.extend({"RemoveIndex": {
+                key: index[key] for key in ("target", "class", "property", "kind")
+            }} for index in indexes)
+            self.execute(query, success_statuses=[0, 2])
+            schema = self.get_schema()
+            if legacy:
+                return not any((schema.get(section) or {}).get("returned")
+                               for section in ("entities", "connections"))
+            return all(entry.get("matched", 0) == 0
+                       for section in ("nodes", "edges")
+                       for entry in schema.get(section) or [])
+        except Exception:
+            logger.exception("Could not remove all objects")
+            return False
 
     def user_log_message(self, message: str, level: str = "INFO") -> None:
         """
@@ -1279,22 +1110,15 @@ class Utils(object):
         created = response[0]["GenerateToken"]
         return created['token']
 
-    def assign_token(self, user: str, token: str) -> None:
-        assign_token_query = [
-            {"UpdateUser": {"username": user, "add_tokens": [token]}}]
+    def _update_tokens(self, user: str, operation: str, token: str) -> None:
+        command = "UpdateUser" if is_legacy(self.client) else "AlterUser"
+        self.execute([{command: {"username": user, operation: [token]}}])
 
-        try:
-            response, _ = self.execute(assign_token_query)
-        except Exception as e:
-            raise Exception(f"Error assigning token: {e}")
+    def assign_token(self, user: str, token: str) -> None:
+        self._update_tokens(user, "add_tokens", token)
 
     def remove_token(self, user: str, token: str) -> None:
-        remove_token_query = [
-            {"UpdateUser": {"username": user, "remove_tokens": [token]}}]
-        try:
-            response, _ = self.execute(remove_token_query)
-        except Exception as e:
-            raise Exception(f"Error removing token: {e}")
+        self._update_tokens(user, "remove_tokens", token)
 
 
 def create_connector(name=None, key=None):

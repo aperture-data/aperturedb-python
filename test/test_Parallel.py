@@ -96,37 +96,28 @@ class TestParallel():
             print("Failed to renew Session")
             raise
 
-    def test_dictResponseHandling(self):
-        """
-        Verifies that it handles a dict response from a failing server properly.
-        Guards against regression to "unhashable type: 'slice'" when r is a dict.
-        """
-        from unittest.mock import MagicMock
-        try:
-            elements = 10
-            generator = GeneratorWithErrors(elements=elements)
-            db = MagicMock(spec=Connector)
-            db.clone.return_value = db
-            db.config = "mock_config"
-            db.query.return_value = ([{"GetSchema": {"status": 0}}], [])
-            querier = ParallelQuery(db, dry_run=False)
-
-            # Now set the mock for the actual queries
-            db.query.return_value = (
-                {"status": 3, "error_msg": "mock error"}, [])
-            db.last_query_ok.return_value = True
-            db.get_last_query_time.return_value = 1.0
-
-            querier.query(generator, batchsize=2, numthreads=1, stats=True)
-
-            # Since all queries got status 3, no commands or queries succeeded.
-            assert querier.get_succeeded_commands() == 0
-            assert querier.get_succeeded_queries() == 0
-            # Ensure stats were recorded properly
-            assert len(querier.actual_stats) > 0
-        except Exception as e:
-            print(e)
-            raise
+    def test_request_failure_identifies_the_command_and_input(self):
+        from unittest.mock import Mock
+        generator = GeneratorWithErrors(elements=10, error_pct=0)
+        generator.error_handler = Mock()
+        db = Mock(spec=Connector)
+        db.clone.return_value = db
+        db.query.return_value = ([{"GetStatus": {"status": 0}}], [])
+        querier = ParallelQuery(db)
+        from aperturedb.types import QueryResults
+        db.query.return_value = (QueryResults(
+            [{"FindEntity": {"status": 0}},
+             {"FindEntity": {"status": 3, "info": "Expected 1 match but found 2."}}],
+            {"version": 3, "status": 409, "code": "unexpected_count", "outcome": "rolled_back"}), [])
+        querier.query(generator, batchsize=2, numthreads=1)
+        assert querier.get_succeeded_commands() == 0
+        assert querier.get_succeeded_queries() == 0
+        assert querier.error_counter == 5
+        errors = [call.args[0]
+                  for call in generator.error_handler.call_args_list]
+        assert [error.input_index for error in errors] == [1, 3, 5, 7, 9]
+        assert all(error.command_index == 1 and error.input_command_index == 0
+                   for error in errors)
 
     def test_transformers(self, db: Connector):
         """

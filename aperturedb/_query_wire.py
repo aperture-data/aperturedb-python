@@ -1,25 +1,126 @@
-"""Bounded native-v2 and HTTP multipart response readers.
+"""Bounded, single-frame readers for native and HTTP queries."""
 
-These readers deliberately do not reconnect or replay requests. Once query
-bytes have been written, a transport failure leaves its execution uncertain.
-"""
-
-import io
 import json
+import math
 import struct
 from email.message import Message
 
+from aperturedb.types import QueryResults
 
-HELLO_VERSION = 2
-LEGACY_HELLO_VERSION = 1
-HELLO_HEADER = "ApertureDB-Hello-Version"
+PROTOCOL_VERSION = 3
+PREFIX = struct.Struct("!III")
+MAX_HEADER = 65536
+MAX_RESPONSE_HEADER = 4096
 MAX_BLOBS = (1 << 24) - 1
 CHUNK_SIZE = 64 * 1024
 WHITESPACE = b" \t\r\n"
 
 
 class ProtocolError(ConnectionError):
-    """An invalid or incomplete server response; the connection is unusable."""
+    """An invalid or incomplete response makes the connection unusable."""
+
+
+def _finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("Nonfinite number")
+    return value
+
+
+def _invalid_number(_):
+    raise ValueError("Invalid numeric literal")
+
+
+def _unique_header(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ProtocolError("Duplicate query header field")
+    return fields
+
+
+def _validate_array(result):
+    if not isinstance(result, list):
+        raise ProtocolError("Expected a response array")
+    # Iterate only through containers. Do not allocate a second list of rows.
+    stack = [iter(result)]
+    while stack:
+        try:
+            item = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if isinstance(item, (dict, list)):
+            if len(stack) == 256:
+                raise ProtocolError("Response JSON exceeds its nesting limit")
+            stack.append(
+                iter(item.values() if isinstance(item, dict) else item))
+    return result
+
+
+def validate_header(header):
+    if not isinstance(header, dict) or set(header) - {
+            "version", "status", "outcome", "code", "expected_blobs", "received_blobs"}:
+        raise ProtocolError("Invalid query response fields")
+    version, status = header.get("version"), header.get("status")
+    if type(version) is not int or version != PROTOCOL_VERSION:
+        raise ProtocolError("Expected ApertureDB protocol version 3")
+    outcome = header.get("outcome")
+    if type(status) is not int or outcome not in (
+            "applied", "rejected", "rolled_back", "unknown"):
+        raise ProtocolError("Invalid query status or outcome")
+    if status == 200:
+        if outcome != "applied" or len(header) != 3:
+            raise ProtocolError("Invalid success header")
+    else:
+        code = header.get("code")
+        if not 400 <= status <= 599 or not isinstance(code, str) or not code or any(
+                c not in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in code):
+            raise ProtocolError("Invalid query error header")
+        expected = 6 if code == "blob_count_mismatch" else 4
+        if len(header) != expected:
+            raise ProtocolError("Incorrect query error metadata")
+        for field in ("expected_blobs", "received_blobs"):
+            if field in header and (type(header[field]) is not int or
+                                    not 0 <= header[field] <= 0xffffffff):
+                raise ProtocolError("Invalid blob count in error metadata")
+    return header
+
+
+_HTTP_FIELDS = {
+    "aperturedb-" + field.replace("_", "-"): field
+    for field in ("version", "outcome", "array_size", "blob_count", "code",
+                  "expected_blobs", "received_blobs")
+}
+
+
+def http_metadata(response):
+    header = {"status": response.status_code}
+    sizes = {}
+    raw = getattr(getattr(response, "raw", None), "headers", None)
+    for key, value in response.headers.items():
+        name = key.lower()
+        if not name.startswith("aperturedb-"):
+            continue
+        field = _HTTP_FIELDS.get(name)
+        if field is None:
+            raise ProtocolError("Unknown HTTP query metadata")
+        if field in header or field in sizes or (
+                hasattr(raw, "getlist") and len(raw.getlist(key)) > 1):
+            raise ProtocolError("Duplicate HTTP query metadata")
+        if field not in ("code", "outcome"):
+            if not isinstance(value, str) or len(value) > 10 or not value.isascii() or not value.isdecimal():
+                raise ProtocolError("Invalid HTTP query metadata")
+            value = int(value)
+            if value > 0xffffffff:
+                raise ProtocolError("HTTP query metadata exceeds uint32")
+        if field in ("array_size", "blob_count"):
+            sizes[field] = value
+        else:
+            header[field] = value
+    if len(sizes) != 2:
+        raise ProtocolError(
+            f"HTTP {response.status_code} without a database response")
+    return validate_header(header), sizes["array_size"], sizes["blob_count"]
 
 
 class BufferedInput:
@@ -35,6 +136,10 @@ class BufferedInput:
             self.position = 0
         return bool(self.buffer)
 
+    def peek(self):
+        """Inspect the first available byte without consuming the frame."""
+        return self.buffer[self.position] if self._fill() else None
+
     def byte(self, optional=False):
         if not self._fill():
             if optional:
@@ -45,12 +150,13 @@ class BufferedInput:
         self.consumed += 1
         return value
 
-    def peek(self):
-        if not self._fill():
-            raise ProtocolError("Incomplete query response")
-        return self.buffer[self.position]
-
-    def exact(self, count):
+    def _take(self, count):
+        end = self.position + count
+        if end <= len(self.buffer):
+            result = self.buffer[self.position:end]
+            self.position = end
+            self.consumed += count
+            return result
         output = bytearray()
         while count:
             if not self._fill():
@@ -60,74 +166,50 @@ class BufferedInput:
             self.position += size
             self.consumed += size
             count -= size
-        return bytes(output)
+        return output
+
+    def exact(self, count):
+        return bytes(self._take(count))
+
+    def _json(self, size, *, header=False):
+        try:
+            # Release the wire buffer before constructing the result tree.
+            text = self._take(size).decode("utf-8")
+            return json.loads(text, parse_float=_finite, parse_constant=_invalid_number,
+                              object_pairs_hook=_unique_header if header else None)
+        except (ValueError, RecursionError, OverflowError):
+            raise ProtocolError("Invalid response JSON") from None
+
+    def header(self, size):
+        return validate_header(self._json(size, header=True))
 
     def until(self, delimiter, limit):
+        # Most multipart headers fit in the current receive buffer.
+        if not self._fill():
+            raise ProtocolError("Incomplete query response")
+        end = self.buffer.find(delimiter, self.position)
+        if end >= 0:
+            if end - self.position > limit:
+                raise ProtocolError("Response metadata exceeds its size limit")
+            result = self.buffer[self.position:end]
+            self.consumed += end + len(delimiter) - self.position
+            self.position = end + len(delimiter)
+            return result
+
+        # The delimiter itself can straddle two receives.
         output = bytearray()
         while True:
             value = self.byte()
             output.append(value)
             if output.endswith(delimiter):
                 return bytes(output[:-len(delimiter)])
-            if len(output) > limit + len(delimiter):
+            if len(output) >= limit + len(delimiter):
                 raise ProtocolError("Response metadata exceeds its size limit")
 
-    def whitespace(self, limit=None):
-        start = self.consumed
-        while self.peek() in WHITESPACE:
-            self.byte()
-            if limit is not None and self.consumed - start > limit:
-                raise ProtocolError("Response exceeds its size limit")
-
-    def all(self, limit):
-        output = bytearray()
-        while self._fill():
-            chunk = self.buffer[self.position:]
-            if len(output) + len(chunk) > limit:
-                raise ProtocolError("Response exceeds its size limit")
-            output.extend(chunk)
-            self.position = len(self.buffer)
-            self.consumed += len(chunk)
-        return bytes(output)
-
-    def json(self, limit):
-        raw = bytearray()
-        start = self.consumed
-        depth = 0
-        quoted = escaped = False
-        while True:
-            value = self.byte()
-            if self.consumed - start > limit:
-                raise ProtocolError("Response JSON exceeds its size limit")
-            if not raw and value in WHITESPACE:
-                continue
-            if not raw and value not in b"[{":
-                raise ProtocolError(
-                    "Response must start with a JSON array or object")
-            raw.append(value)
-            if len(raw) > limit:
-                raise ProtocolError("Response JSON exceeds its size limit")
-            if quoted:
-                if escaped:
-                    escaped = False
-                elif value == ord("\\"):
-                    escaped = True
-                elif value == ord('"'):
-                    quoted = False
-            elif value == ord('"'):
-                quoted = True
-            elif value in b"[{":
-                depth += 1
-                if depth > 256:
-                    raise ProtocolError(
-                        "Response JSON exceeds its nesting limit")
-            elif value in b"]}":
-                depth -= 1
-                if not depth:
-                    try:
-                        return json.loads(raw)
-                    except (ValueError, UnicodeError) as error:
-                        raise ProtocolError("Invalid response JSON") from error
+    def array(self, size, limit):
+        if not 2 <= size <= min(limit, 0xffffffff):
+            raise ProtocolError("Response JSON exceeds its size limit")
+        return _validate_array(self._json(size))
 
 
 class ResponseBlob:
@@ -182,14 +264,18 @@ class ResponseBlob:
 class QueryResponse:
     """JSON metadata followed by an ordered, lazy iterator of binary blobs."""
 
-    def __init__(self, metadata, release):
-        self.json = metadata
-        self.blobs = self
+    def __init__(self, header, metadata, release):
+        self.header = header
+        self.json = QueryResults(metadata, header)
         self.complete = False
         self.closed = False
         self._release = release
         self._next_blob = None
         self._active_blob = None
+
+    @property
+    def blobs(self):
+        return self
 
     def __enter__(self):
         return self
@@ -210,8 +296,10 @@ class QueryResponse:
         if self.complete:
             raise StopIteration
         try:
-            self._active_blob = self._next_blob()
-            return self._active_blob
+            blob = self._next_blob()
+            # An empty final blob can close the stream during construction.
+            self._active_blob = blob if blob.remaining else None
+            return blob
         except StopIteration:
             self.finish()
             raise
@@ -233,43 +321,31 @@ class QueryResponse:
     def close(self):
         if not self.closed:
             self.closed = True
+            # These callbacks and the current blob can refer back to the
+            # response. Release large results without waiting for cyclic GC.
+            self._next_blob = self._active_blob = None
+            release, self._release = self._release, None
             try:
-                self._release(self.complete)
+                release(self.complete)
             except BaseException:
                 self.complete = False
                 raise
 
 
-def buffered_response(metadata, blobs, release):
-    """Expose already-buffered legacy responses through the streaming API."""
-    result = QueryResponse(metadata, release)
-    remaining = iter(blobs)
-    count = len(blobs)
-
-    def completed():
-        nonlocal count
-        count -= 1
-        if not count:
-            result.finish()
-
-    def next_blob():
-        data = next(remaining)
-        return ResponseBlob(result, len(data), io.BytesIO(data).read, completed)
-
-    result._next_blob = next_blob
-    if not blobs:
-        result.finish()
-    return result
-
-
 def native_response(source, limit, release):
     start = source.consumed
-    metadata = source.json(limit)
-    source.whitespace(limit - (source.consumed - start))
-    count = struct.unpack("!I", source.exact(4))[0]
-    if count > MAX_BLOBS or count * 8 + source.consumed - start > limit:
-        raise ProtocolError("Response blob count exceeds its size limit")
-    result = QueryResponse(metadata, release)
+    header_size, array_size, count = PREFIX.unpack(source.exact(PREFIX.size))
+    if (not 2 <= header_size <= MAX_RESPONSE_HEADER or count > MAX_BLOBS or
+            PREFIX.size + header_size + array_size + 8 * count > limit):
+        raise ProtocolError("Invalid query response dimensions or size limit")
+    header = source.header(header_size)
+    metadata = source.array(array_size, limit)
+    # The server closes after a framing error because the next boundary
+    # cannot be trusted. Return the rejection and discard this socket.
+    reusable = header.get("code") not in (
+        "invalid_request", "unsupported_version", "unavailable")
+    result = QueryResponse(
+        header, metadata, lambda complete: release(complete and reusable))
     remaining = count
 
     def completed():
@@ -290,7 +366,9 @@ def native_response(source, limit, release):
     return result
 
 
-def multipart_response(source, content_type, limit, release):
+def multipart_response(source, content_type, limit, release, header, array_size, blob_count):
+    if blob_count > MAX_BLOBS or array_size + blob_count > limit:
+        raise ProtocolError("Response exceeds its size limit")
     message = Message()
     message["content-type"] = content_type
     boundary = message.get_param("boundary")
@@ -300,7 +378,7 @@ def multipart_response(source, content_type, limit, release):
         boundary = boundary.encode("ascii")
     except UnicodeError as error:
         raise ProtocolError("Invalid multipart boundary") from error
-    if len(boundary) > 200 or any(value < 32 or value > 126 for value in boundary):
+    if len(boundary) > 70 or any(value < 33 or value > 126 for value in boundary):
         raise ProtocolError("Invalid multipart boundary")
     marker = b"--" + boundary
     start = source.consumed
@@ -327,17 +405,20 @@ def multipart_response(source, content_type, limit, release):
     first = headers()
     if first.get("content-type", "").split(";", 1)[0].lower() != "application/json":
         raise ProtocolError("The first multipart part must contain JSON")
-    metadata = source.json(limit)
-    result = QueryResponse(metadata, release)
+    if "content-length" in first and first["content-length"] != str(array_size):
+        raise ProtocolError("Conflicting JSON part length")
+    metadata = source.array(array_size, limit - (source.consumed - start))
+    result = QueryResponse(header, metadata, release)
     next_headers = None
     count = 0
-    initial = True
     need_boundary = True
 
     def boundary_end():
         nonlocal next_headers
         ending = source.exact(2)
         if ending == b"--":
+            if count != blob_count:
+                raise ProtocolError("Incomplete multipart response blobs")
             # Require both MIME closure and completion of HTTP transfer framing.
             # requests raises on an incomplete chunked body while reading EOF.
             tail = bytearray()
@@ -353,6 +434,8 @@ def multipart_response(source, content_type, limit, release):
                     "Multipart response exceeds its size limit")
             result.finish()
         elif ending == b"\r\n":
+            if count == blob_count:
+                raise ProtocolError("Excess multipart response blobs")
             next_headers = headers()
         else:
             raise ProtocolError("Incomplete multipart closing boundary")
@@ -364,15 +447,9 @@ def multipart_response(source, content_type, limit, release):
         need_boundary = True
 
     def next_blob():
-        nonlocal next_headers, count, initial, need_boundary
+        nonlocal next_headers, count, need_boundary
         if need_boundary:
-            if initial:
-                whitespace = source.until(b"\r\n" + marker,
-                                          max(0, limit - (source.consumed - start)))
-                if any(value not in WHITESPACE for value in whitespace):
-                    raise ProtocolError("Unexpected bytes after response JSON")
-                initial = False
-            elif source.exact(len(marker) + 2) != b"\r\n" + marker:
+            if source.exact(len(marker) + 2) != b"\r\n" + marker:
                 raise ProtocolError("Invalid multipart blob boundary")
             boundary_end()
             need_boundary = False

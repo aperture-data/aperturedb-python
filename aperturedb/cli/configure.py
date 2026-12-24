@@ -176,11 +176,13 @@ def create(
         as_global: Annotated[bool, typer.Option(
             help="Project level vs global level")] = True,
         host: Annotated[str, typer.Option(help="Host name")] = "localhost",
-        port: Annotated[int, typer.Option(help="Port number")] = 55555,
+        port: Annotated[Optional[int], typer.Option(
+            min=1, max=65535,
+            help="Port (native TLS 55555, HTTPS 443, HTTP 80). Required for plaintext TCP.")] = None,
         username: Annotated[str, typer.Option(help="Username")] = "admin",
         password: Annotated[str, typer.Option(help="Password")] = "admin",
         use_rest: Annotated[bool, typer.Option(help="Use REST")] = False,
-        use_ssl: Annotated[bool, typer.Option(help="Use SSL")] = True,
+        use_ssl: Annotated[bool, typer.Option(help="Use TLS")] = True,
         ca_cert: Annotated[Optional[str],
                            typer.Option(help="CA certificate")] = "",
         verify_hostname: Annotated[bool, typer.Option(
@@ -238,8 +240,12 @@ def create(
     if from_json:
         assert interactive, "Interactive mode must be enabled for --from-json"
         json_str = typer.prompt("Enter JSON string", hide_input=True)
-        gen_config = _create_configuration_from_json(
-            json_str, name=name, name_required=True)
+        try:
+            gen_config = _create_configuration_from_json(
+                json_str, name=name, name_required=True)
+        except ValueError as error:
+            raise typer.BadParameter(
+                str(error), param_hint="--from-json") from error
         check_for_overwrite(gen_config.name)
         name = name if name is not None else gen_config.name
     elif from_key:
@@ -270,16 +276,24 @@ def create(
         if interactive:
             db_host = typer.prompt(
                 f"Enter {APP_NAME} host name", default=db_host)
+            db_use_rest = typer.confirm("Use REST", default=db_use_rest)
+            db_use_ssl = typer.confirm("Use TLS", default=db_use_ssl)
+            if db_port is None:
+                db_port = Configuration.config_default_port(
+                    db_use_rest, db_use_ssl)
             db_port = typer.prompt(
-                f"Enter {APP_NAME} port number", default=db_port)
+                f"Enter {APP_NAME} port number", type=int, default=db_port)
+            if not 1 <= db_port <= 65535:
+                raise typer.BadParameter(
+                    "Port must be between 1 and 65535", param_hint="--port")
             db_username = typer.prompt(
                 f"Enter {APP_NAME} username", default=db_username)
             db_password = typer.prompt(
                 f"Enter {APP_NAME} password", hide_input=True, default=db_password)
-            db_use_rest = typer.confirm(
-                f"Use REST [Note: Only if ApertureDB is setup to receive HTTP requests]", default=db_use_rest)
-            db_use_ssl = typer.confirm(
-                f"Use SSL [Note: ApertureDB's defaults do not allow non SSL traffic]", default=db_use_ssl)
+        if db_port is None and not db_use_ssl and not db_use_rest:
+            raise typer.BadParameter(
+                "Plaintext native connections require --port", param_hint="--port")
+        if interactive and db_use_ssl:
             db_ca_cert = typer.prompt(
                 f"Enter {APP_NAME} CA certificate's path (if custom CA is used)", default=db_ca_cert)
             if db_ca_cert != "":

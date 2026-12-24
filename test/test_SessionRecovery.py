@@ -7,179 +7,160 @@ import time
 
 import pytest
 
-from aperturedb.Connector import Connector, Session, UnauthorizedException
+from aperturedb.Connector import Connector, Session
 from aperturedb.ConnectorRest import ConnectorRest
-from aperturedb._query_wire import HELLO_VERSION, LEGACY_HELLO_VERSION
+from aperturedb.QueryError import QueryError
+from aperturedb.types import QueryResults
 
 
-REJECTED = {"status": -1, "code": "unauthenticated",
-            "info": "Session rejected"}
-LEGACY_REJECTED = {"status": -1, "info": "Not Authenticated!"}
+OK = {"version": 3, "status": 200, "outcome": "applied"}
+REJECTED = QueryResults([], {"version": 3, "status": 401, "outcome": "rejected",
+                             "code": "unauthenticated"})
+EXPIRED = QueryResults([], {**REJECTED.header, "code": "token_expired"})
+
+
+def login_failure(message):
+    return QueryResults([{"Authenticate": {"status": -1, "info": message}}], REJECTED.header)
+
+
 QUERY = [{"AddEntity": {"class": "SessionRecovery"}}]
-SUCCESS = [{"AddEntity": {"status": 0}}]
+SUCCESS = QueryResults([{"AddEntity": {"status": 0}}], OK)
+LOGIN = [{"Authenticate": {"username": "alice", "password": "password"}}]
 
 
 def session(token="old"):
-    return Session(token, "refresh-" + token, 3600, 7200, time.time())
+    return Session(token, 3600, time.time())
 
 
-def authenticated(command, token="new"):
-    return [{command: {
-        "status": 0,
-        "session_token": token,
-        "refresh_token": "refresh-" + token,
-        "session_token_expires_in": 3600,
-        "refresh_token_expires_in": 7200,
-    }}]
+def authenticated(token="new"):
+    return QueryResults([{"Authenticate": {"status": 0, "token": token}}], OK)
 
 
-def negotiated(monkeypatch, version):
-    """Make every connector, clones included, report this hello version."""
+def connected_clients(monkeypatch):
+    """Make every connector, clones included, appear connected."""
 
     def connected(self, details=None):
         self.connected = True
-        self._hello_version = version
     monkeypatch.setattr(Connector, "_ensure_connection", connected)
 
 
 @pytest.fixture(params=[Connector, ConnectorRest], ids=["TCP", "REST"])
 def connector(request, monkeypatch):
-    # Refresh-token sessions are the ApertureDB 0.20 (hello v1) login.
-    negotiated(monkeypatch, LEGACY_HELLO_VERSION)
-    client = request.param(user="alice", password="password", use_ssl=False)
+    connected_clients(monkeypatch)
+    client = request.param(user="alice", password="password")
     client.shared_data.session = session()
     client.authenticated = True
     yield client
     client.close()
 
 
-@pytest.mark.parametrize("rejection", [REJECTED, LEGACY_REJECTED],
-                         ids=["structured", "legacy"])
-def test_revoked_session_is_renewed_before_local_expiry(
+@pytest.mark.parametrize("rejection", [REJECTED, EXPIRED],
+                         ids=["unauthenticated", "expired"])
+def test_revoked_token_is_replaced_before_local_expiry(
         connector, monkeypatch, rejection):
     calls = []
+    shared_lock = connector.shared_data.lock
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         command = next(iter(q[0]))
-        calls.append((command, connector.shared_data.session.session_token))
-        if command == "RefreshToken":
-            assert q == [{"RefreshToken": {"refresh_token": "refresh-old"}}]
-            assert not try_resume
-            return authenticated(command), []
+        session = connector.shared_data.session
+        calls.append(
+            (command, None if session is None else session.session_token))
+        if command == "Authenticate":
+            assert q == LOGIN
+            return authenticated(), []
         return (rejection if len(calls) == 1 else SUCCESS), []
 
     assert connector.shared_data.session.valid()
     monkeypatch.setattr(connector, "_query", query)
     assert connector.query(QUERY) == (SUCCESS, [])
-    assert calls == [("AddEntity", "old"), ("RefreshToken", "old"),
+    assert calls == [("AddEntity", "old"), ("Authenticate", None),
                      ("AddEntity", "new")]
-
-
-@pytest.mark.parametrize("refresh_failure", [
-    REJECTED,
-    LEGACY_REJECTED,
-    [{"RefreshToken": {"status": -1, "info": "Refresh token revoked"}}],
-], ids=["structured-error", "legacy-error", "command-error"])
-@pytest.mark.parametrize("personal_token", [False, True])
-def test_rejected_refresh_logs_in_again(connector, monkeypatch,
-                                        refresh_failure, personal_token):
-    calls = []
-    shared_lock = connector.shared_data.lock
-    if personal_token:
-        connector.config.username = None
-        connector.config.password = ""
-        connector.token = "adbp_personal-token"
-
-    def query(q, blobs=None, try_resume=True):
-        command = next(iter(q[0]))
-        calls.append(command)
-        if command == "RefreshToken":
-            assert not try_resume
-            return refresh_failure, []
-        if command == "Authenticate":
-            assert not try_resume
-            assert connector.shared_data.session is None
-            expected = (
-                {"token": "adbp_personal-token"} if personal_token else
-                {"username": "alice", "password": "password"})
-            assert q == [{"Authenticate": expected}]
-            return authenticated(command), []
-        return (REJECTED if len(calls) == 1 else SUCCESS), []
-
-    monkeypatch.setattr(connector, "_query", query)
-    assert connector.query(QUERY) == (SUCCESS, [])
-    assert calls == ["AddEntity", "RefreshToken", "Authenticate", "AddEntity"]
     assert connector.shared_data.lock is shared_lock
 
 
-@pytest.mark.parametrize("expired", [False, True], ids=["rejected", "local-expiry"])
-@pytest.mark.parametrize("personal", [False, True], ids=["password", "personal-token"])
-def test_upgrade_replaces_cached_legacy_pair(connector, monkeypatch, expired, personal):
-    negotiated(monkeypatch, HELLO_VERSION)
-    if expired:
-        connector.shared_data.session.session_token_ttl = 0
-    if personal:
-        connector.config.password = ""
-        connector.token = "adbp_personal"
-    calls = []
+@pytest.mark.parametrize("failure, expected", [(login_failure("Login failed"), 0), (REJECTED, None)])
+def test_login_error_position_excludes_credentials(connector, monkeypatch, failure, expected):
+    monkeypatch.setattr(connector, "_query", lambda *a, **kw: (failure, []))
+    with pytest.raises(QueryError) as caught:
+        connector._authenticate("alice", password="private!")
+    assert caught.value.command_index == expected
+    assert caught.value.command == ("Authenticate" if expected == 0 else None)
+    assert caught.value.query_status == 401
+    assert "private!" not in repr(caught.value.query)
 
-    def query(q, blobs=None, try_resume=True):
-        command = next(iter(q[0]))
-        calls.append(command)
-        if command == "RefreshToken":
-            assert not try_resume
-            return {"status": -1, "info": "JSON Command 1: [RefreshToken]: Unknown command."}, []
-        if command == "Authenticate":
-            assert not try_resume
-            expected = {"token": "adbp_personal"} if personal else {
-                "password": "password"}
-            assert q[0][command] == {"username": "alice", **expected}
-            return [{"Authenticate": {"status": 0, "token": "adbs_new"}}], []
-        if connector.shared_data.session.session_token == "old":
-            return REJECTED, []
-        assert connector.shared_data.session.session_token == "adbs_new"
-        return SUCCESS, []
 
-    monkeypatch.setattr(connector, "_query", query)
-    assert connector.query(QUERY) == (SUCCESS, [])
-    assert connector.shared_data.session.signed
-    assert calls == ([] if expired else ["AddEntity"]) + [
-        "RefreshToken", "Authenticate", "AddEntity"]
+def test_login_command_failure_preserves_header(connector, monkeypatch):
+    failure = QueryResults([{"Authenticate": {
+        "status": -1, "info": "Result unavailable."}}], OK)
+    monkeypatch.setattr(connector, "_query", lambda *a, **kw: (failure, []))
+    with pytest.raises(QueryError) as caught:
+        connector._authenticate("alice", password="private!")
+    error = caught.value
+    assert error.query_status == 200
+    assert error.outcome == "applied"
+    assert error.status == -1
+    assert error.command_index == 0
+    assert "private!" not in repr(error.query)
+
+
+@pytest.mark.parametrize("result, blobs", [
+    ({"status": 1}, []),
+    ({"status": 2}, []),
+    ({"status": 0, "command_index": 1}, []),
+    ({"status": 0, "code": "unauthenticated"}, []),
+    ({"status": False}, []),
+    ({"status": 0}, [b"unexpected"]),
+])
+def test_invalid_login_never_installs_a_token(connector, monkeypatch, result, blobs):
+    from aperturedb._query_wire import ProtocolError
+
+    session = connector.shared_data.session
+    reply = QueryResults(
+        [{"Authenticate": {**result, "token": "unexpected"}}], OK)
+    monkeypatch.setattr(connector, "_query", lambda *a, **kw: (reply, blobs))
+    with pytest.raises(ProtocolError):
+        connector._authenticate("alice", password="private!")
+    assert connector.shared_data.session is session
 
 
 def test_failed_login_does_not_retry_original_query(connector, monkeypatch):
     calls = []
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         command = next(iter(q[0]))
         calls.append(command)
         if command == "Authenticate":
-            return [{command: {"status": -1, "info": "Password reset"}}], []
+            return login_failure("Password reset"), []
         return REJECTED, []
 
     monkeypatch.setattr(connector, "_query", query)
-    with pytest.raises(Exception, match="Password reset"):
+    with pytest.raises(QueryError, match="Password reset") as caught:
         connector.query(QUERY)
-    assert calls == ["AddEntity", "RefreshToken", "Authenticate"]
+    assert caught.value.command_index == 0
+    assert caught.value.command == "Authenticate"
+    assert "password" not in repr(caught.value.query)
+    assert calls == ["AddEntity", "Authenticate"]
     assert connector.shared_data.session is None
 
 
 @pytest.mark.parametrize("response", [
-    {"status": -1, "info": "Permission denied"},
-    {"status": -1, "info": "Transaction failed"},
-    {"status": 0, "info": "Not Authenticated!"},
-    {"status": 0, "code": "unauthenticated"},
-    {"status": -1, "code": "forbidden", "info": "Not Authenticated!"},
-    [{"AddEntity": {"status": -1, "code": "unauthenticated"}}],
-    [{"AddEntity": {"status": -1, "info": "Not Authenticated!"}}],
-    [{"AddEntity": {"status": 0}},
-     {"AddEntity": {"status": -1, "info": "Not Authenticated!"}}],
+    QueryResults([], dict(REJECTED.header, code="forbidden", status=403)),
+    QueryResults([], dict(REJECTED.header, code="write_unconfirmed",
+                 status=500, outcome="unknown")),
+    QueryResults([], dict(REJECTED.header, code="result_unavailable",
+                 status=500, outcome="applied")),
+    QueryResults([], dict(REJECTED.header, outcome="rolled_back")),
+    QueryResults(
+        [{"AddEntity": {"status": -1, "info": "Token expired."}}], OK),
+    QueryResults([{"AddEntity": {"status": 0}}], EXPIRED.header),
+    QueryResults([{"AddEntity": None}], EXPIRED.header),
 ])
 def test_only_transaction_authentication_rejection_is_retried(
         connector, monkeypatch, response):
     calls = []
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         calls.append(q)
         return response, []
 
@@ -188,23 +169,21 @@ def test_only_transaction_authentication_rejection_is_retried(
     assert calls == [QUERY]
 
 
-@pytest.mark.parametrize("command", ["Authenticate", "RefreshToken"])
 @pytest.mark.parametrize("serialized", [False, True], ids=["object", "json"])
 @pytest.mark.parametrize("state", ["valid", "expired", "missing"])
 def test_explicit_authentication_failure_is_not_retried(
-        connector, monkeypatch, command, serialized, state):
+        connector, monkeypatch, serialized, state):
     calls = []
     if state == "expired":
         connector.shared_data.session.session_token_ttl = 0
     elif state == "missing":
         connector.shared_data.session = None
     original = connector.shared_data.session
-    query = [{command: {}}]
+    query = [{"Authenticate": {}}]
     if serialized:
         query = json.dumps(query)
 
-    def rejected(q, blobs=None, try_resume=True):
-        assert not try_resume
+    def rejected(q, blobs=None):
         calls.append(q)
         return REJECTED, []
 
@@ -218,40 +197,44 @@ def test_query_failure_does_not_trigger_session_recovery(
         connector, monkeypatch):
     calls = []
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         calls.append(q)
         raise OSError("Response lost after possible commit")
 
     monkeypatch.setattr(connector, "_query", query)
+    connector.response = [{"AddEntity": {"status": 0}}]
+    connector.blobs = [b"previous"]
     with pytest.raises(OSError, match="possible commit"):
         connector.query(QUERY)
     assert calls == [QUERY]
+    assert not connector.last_query_ok()
+    assert connector.get_response() is None and connector.get_blobs() == []
 
 
 def test_original_query_is_retried_at_most_once(connector, monkeypatch):
     calls = []
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         command = next(iter(q[0]))
         calls.append(command)
-        if command == "RefreshToken":
-            return authenticated(command), []
+        if command == "Authenticate":
+            return authenticated(), []
         return REJECTED, []
 
     monkeypatch.setattr(connector, "_query", query)
     assert connector.query(QUERY) == (REJECTED, [])
-    assert calls == ["AddEntity", "RefreshToken", "AddEntity"]
+    assert calls == ["AddEntity", "Authenticate", "AddEntity"]
 
 
 def test_session_renewed_by_clone_is_reused(connector, monkeypatch):
     calls = []
     clone = connector.clone()
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         calls.append(q)
         assert q == QUERY
         if len(calls) == 1:
-            # The other connector refreshed while this query was in flight.
+            # The other connector logged in again while this query was in flight.
             clone.shared_data.session = session("from-clone")
             return REJECTED, []
         assert connector.shared_data.session.session_token == "from-clone"
@@ -264,7 +247,7 @@ def test_session_renewed_by_clone_is_reused(connector, monkeypatch):
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_concurrent_clones_refresh_shared_session_once(
+def test_concurrent_clones_renew_shared_session_once(
         connector, monkeypatch, expired):
     clone = connector.clone()
     rejected = connector.shared_data.session
@@ -274,11 +257,10 @@ def test_concurrent_clones_refresh_shared_session_once(
     calls = []
     shared_lock = connector.shared_data.lock
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         calls.append(q)
-        assert q == [{"RefreshToken": {"refresh_token": "refresh-old"}}]
-        assert not try_resume
-        return authenticated("RefreshToken"), []
+        assert q == LOGIN
+        return authenticated(), []
 
     monkeypatch.setattr(connector, "_query", query)
     monkeypatch.setattr(clone, "_query", query)
@@ -306,10 +288,9 @@ def test_concurrent_initial_logins_share_lock(connector, monkeypatch):
     barrier = Barrier(2)
     calls = []
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         calls.append(q)
-        assert not try_resume
-        return authenticated("Authenticate"), []
+        return authenticated(), []
 
     monkeypatch.setattr(connector, "_query", query)
     monkeypatch.setattr(clone, "_query", query)
@@ -323,29 +304,26 @@ def test_concurrent_initial_logins_share_lock(connector, monkeypatch):
         for future in futures:
             future.result(timeout=5)
 
-    assert calls == [[{"Authenticate": {
-        "username": "alice", "password": "password"}}]]
+    assert calls == [LOGIN]
     assert connector.shared_data.lock is shared_lock
     assert connector.shared_data.session is clone.shared_data.session
     clone.close()
 
 
-def test_exhausted_renewal_does_not_send_original_query(
+def test_failed_renewal_does_not_send_original_query(
         connector, monkeypatch):
     calls = []
     connector.shared_data.session.session_token_ttl = 0
-    monkeypatch.setattr(
-        "aperturedb.Connector.RENEW_SESSION_RETRY_INTERVAL_SEC", 0)
 
-    def query(q, blobs=None, try_resume=True):
+    def query(q, blobs=None):
         calls.append(q)
-        return {"status": -1, "info": "Unexpected server response"}, []
+        return login_failure("Unexpected server response"), []
 
     monkeypatch.setattr(connector, "_query", query)
-    with pytest.raises(UnauthorizedException):
+    with pytest.raises(Exception, match="Unexpected server response"):
         connector.query(QUERY)
-    assert len(calls) == 3
-    assert all("RefreshToken" in q[0] for q in calls)
+    assert calls == [LOGIN]
+    assert connector.shared_data.session is None
 
 
 def test_clone_recovers_after_another_clone_failed_login(connector, monkeypatch):
@@ -353,9 +331,9 @@ def test_clone_recovers_after_another_clone_failed_login(connector, monkeypatch)
     clone.authenticated = True
     calls = []
 
-    def failed_query(q, blobs=None, try_resume=True):
+    def failed_query(q, blobs=None):
         if "Authenticate" in q[0]:
-            return [{"Authenticate": {"status": -1, "info": "Login failed"}}], []
+            return login_failure("Login failed"), []
         return REJECTED, []
 
     monkeypatch.setattr(connector, "_query", failed_query)
@@ -363,11 +341,11 @@ def test_clone_recovers_after_another_clone_failed_login(connector, monkeypatch)
         connector.query(QUERY)
     assert clone.shared_data.session is None
 
-    def successful_query(q, blobs=None, try_resume=True):
+    def successful_query(q, blobs=None):
         command = next(iter(q[0]))
         calls.append(command)
         if command == "Authenticate":
-            return authenticated(command), []
+            return authenticated(), []
         return SUCCESS, []
 
     monkeypatch.setattr(clone, "_query", successful_query)
@@ -380,12 +358,12 @@ def test_clone_recovers_after_another_clone_failed_login(connector, monkeypatch)
 def test_retry_preserves_query_and_blobs(connector, monkeypatch):
     query = [{"AddBlob": {}}]
     blobs = [b"original blob"]
-    response = [{"AddBlob": {"status": 0}}]
+    response = QueryResults([{"AddBlob": {"status": 0}}], OK)
     calls = []
 
-    def send(q, blob_array=None, try_resume=True):
-        if "RefreshToken" in q[0]:
-            return authenticated("RefreshToken"), []
+    def send(q, blob_array=None):
+        if "Authenticate" in q[0]:
+            return authenticated(), []
         calls.append((q, blob_array))
         assert q is query
         assert blob_array is blobs
@@ -404,8 +382,7 @@ def test_disabled_authentication_does_not_renew(connector, monkeypatch, expired)
     original = connector.shared_data.session
     calls = []
 
-    def send(q, blobs=None, try_resume=True):
-        assert not try_resume
+    def send(q, blobs=None):
         calls.append(q)
         return REJECTED, []
 
@@ -426,7 +403,7 @@ def test_clone_clearing_session_before_send_does_not_prevent_recovery(
         connector.shared_data.session = None
         return prepared
 
-    def send(q, blobs=None, try_resume=True):
+    def send(q, blobs=None):
         calls.append(q)
         assert q == QUERY
         if len(calls) == 1:

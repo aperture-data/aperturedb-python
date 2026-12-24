@@ -259,8 +259,6 @@ class ImageUpdateDataCSV(SingleEntityUpdateDataCSV, ImageDataProcessor):
         source_type = self.header[0]
         self.set_processor(self.use_dask, source_type)
 
-        # this class loads a blob, so must set the first query to have a blob.
-        self.blobs_per_query = [1, 0]
         self.format_given = IMG_FORMAT in self.header
         self.props_keys = list(filter(lambda prop: prop not in [
                                IMG_FORMAT, "filename"], self.props_keys))

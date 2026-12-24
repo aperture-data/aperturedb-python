@@ -9,9 +9,8 @@ import pytest
 pytest.importorskip("rdflib")
 
 
-def adapter(version=2):
+def adapter():
     client = MagicMock()
-    client.hello_version = version
     schema = {"nodes": [
         {"type": "entity", "class": "Shared",
             "matched": 1, "properties": {"name": {}}},
@@ -22,9 +21,6 @@ def adapter(version=2):
             "matched": 1, "properties": {"label": {}}},
     ], "edges": [{"class": {"src": "Shared", "connection": "links", "dst": "Shared"},
                   "target": {"src": "entity", "dst": "image"}, "matched": 1}]}
-    if version == 1:
-        schema = {"entities": {"classes": {"_Image": {"properties": {"name": {}}}}},
-                  "connections": None}
     with patch("aperturedb.SPARQL.Utils") as utils:
         utils.return_value.get_schema.return_value = schema
         return SPARQL(client, debug=True), client
@@ -48,14 +44,15 @@ def test_typed_schema_preserves_object_types_and_legal_distinct_prefixes():
                               "links"] == ({entity}, {image})
 
 
-@pytest.mark.parametrize("version,type_name,selector", [
-    (1, "_Image", {}), (2, "image:Shared", {"with_class": "Shared"}),
+@pytest.mark.parametrize("type_name,selector", [
+    ("image:Shared", {"with_class": "Shared"}),
 ])
-def test_blob_retrieval_accepts_uri_objects_full_strings_and_class_selectors(version, type_name, selector):
-    sparql, client = adapter(version)
+def test_blob_retrieval_accepts_uri_objects_full_strings_and_class_selectors(type_name, selector):
+    sparql, client = adapter()
     kind = sparql._make_safe_prefix(type_name)
     uri = URIRef(sparql._make_uri("o", kind + "/42"))
-    client.query.return_value = ([{"FindImage": {"status": 0}}], [b"image"])
+    client.query.return_value = (
+        [{"FindImage": {"status": 0, "returned": 1, "blobs_start": 0}}], [b"image"])
     assert sparql.get_blob(uri) == b"image"
     assert sparql.get_blob(str(uri)) == b"image"
     assert sparql.get_blob(uri, type="adb_Image") == b"image"
@@ -69,7 +66,7 @@ def test_blob_list_preserves_order_across_classes_of_the_same_object_type():
         "o", sparql._make_safe_prefix("image:Shared") + "/1"))
     second = URIRef(sparql._make_uri(
         "o", sparql._make_safe_prefix("image:Other") + "/2"))
-    client.query.return_value = ([{"FindImage": {"entities": [
+    client.query.return_value = ([{"FindImage": {"status": 0, "returned": 2, "blobs_start": 0, "entities": [
         {"_uniqueid": "2", "_blob_index": 0}, {"_uniqueid": "1", "_blob_index": 1}]}}],
         [b"second", b"first"])
     assert sparql.get_blobs([first, second], type="adb_Image") == [
@@ -106,7 +103,7 @@ def test_knn_type_is_the_selected_descriptor_class_and_search_is_scoped():
     ('Shared', 'FindEntity', 'entity'),
     ('adb_Image', 'FindImage', 'image'),
 ])
-def test_legacy_rdf_type_names_select_the_equivalent_typed_category(rdf_type, command, kind):
+def test_untyped_rdf_type_names_select_the_equivalent_typed_category(rdf_type, command, kind):
     sparql, _ = adapter()
     response = [
         {command: {'entities': [{'_uniqueid': '42', 'name': 'selected'}]}}]

@@ -17,7 +17,7 @@ def list(user: Annotated[str, typer.Argument(help="The user the display tokens f
     result, response, blobs = execute_query(
         client=client,
         query=token_list_query,
-        blobs=[])
+        blobs=[], raise_on_error=True)
     utokens = response[0]['GetUserDetails']['tokens']
     if len(utokens) == 0:
         console.log(f"No Tokens for {user}")

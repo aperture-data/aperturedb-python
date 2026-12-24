@@ -57,14 +57,13 @@ class ImageSize():
     def parse(cls, input_str: str) -> ImageSize:
         width = 0
         height = 0
-        fmt = re.compile("(^\d+)\s*(x|X)\s*(\d+)$")
+        fmt = re.compile(r"(^\d+)\s*(x|X)\s*(\d+)$")
 
         try:
             result = fmt.match(input_str)
             width = int(result.group(1))
             height = int(result.group(3))
         except:
-            print("no")
             raise argparse.ArgumentTypeError(
                 f"{input_str} is not a valid image size; requires width x height")
 
