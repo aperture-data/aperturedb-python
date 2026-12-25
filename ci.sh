@@ -125,7 +125,7 @@ build_notebook_dependencies_image(){
     fi
 }
 
-# Develop still builds both notebooks and publishes coverage to ECR.
+# Develop builds the notebook and coverage images without pushing them.
 push_aux_image_to_hub(){
     if [[ $BRANCH_NAME != develop && ${NO_PUSH:-} != true ]]; then
         docker push "$1"
@@ -157,28 +157,6 @@ build_coverage_image(){
     echo "Building image ${COV_IMAGE}"
     docker build -t ${COV_IMAGE} -f coverage/Dockerfile .
     push_aux_image_to_hub "$COV_IMAGE"
-    if [ "${NO_PUSH}" != "true" ]
-    then
-        ECR_REPO_NAME=aperturedb-python-coverage
-        COV_IMAGE=${DOCKER_REPOSITORY}/${ECR_REPO_NAME}${IMAGE_EXTENSION_WITH_VERSION}
-        ECR_NAME=${ECR_REPO_NAME}:${BUILD_VERSION}
-        push_aws_ecr ${COV_IMAGE} ${ECR_NAME} ${ECR_REPO_NAME}
-    fi
-}
-
-push_aws_ecr(){
-    SRC_IMAGE=${1}
-    DST_IMAGE=${2}
-    ECR_REPO_NAME=${3}
-    REGION=us-west-2
-    PREFIX="aperturedata/"
-    docker tag ${SRC_IMAGE} \
-        684446431133.dkr.ecr.${REGION}.amazonaws.com/${DST_IMAGE}
-    docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_DEFAULT_REGION -e AWS_SECRET_ACCESS_KEY amazon/aws-cli ecr get-login-password --region ${REGION} | docker login --username AWS --password-stdin 684446431133.dkr.ecr.${REGION}.amazonaws.com
-
-    docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_DEFAULT_REGION -e AWS_SECRET_ACCESS_KEY amazon/aws-cli ecr create-repository --repository-name ${ECR_REPO_NAME} --region us-west-2  || true
-
-    docker push 684446431133.dkr.ecr.${REGION}.amazonaws.com/${DST_IMAGE}
 }
 
 # Run a step in the background and prefix each line it prints with the step's name.
