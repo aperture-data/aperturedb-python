@@ -1009,7 +1009,7 @@ class Utils(object):
                 "property": index.get("property", index.get("property_key")),
                 "kind": index["kind"],
                 "params": index.get("params", {}),
-                **{key: index[key] for key in ("disabled", "metadata", "progress")
+                **{key: index[key] for key in ("disabled", "metadata", "stats")
                    if key in index},
             } for index in indexes]
         return [{
@@ -1090,7 +1090,7 @@ class Utils(object):
 
     def user_log_message(self, message: str, level: str = "INFO") -> None:
         """
-        Log a message to the user log.
+        Log a message to the user log of an ApertureDB 0.20.0 server.
 
         This is useful because it can later be seen in Grafana, not only as log entries in the ApertureDB
         Logging dashboard, but also as event markers in the ApertureDB Status dashboard.

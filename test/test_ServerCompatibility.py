@@ -110,7 +110,7 @@ def test_modern_descriptor_class_listing_and_count():
         "with_class": "Faces", "results": {"count": True}}}]
 
 
-@pytest.mark.parametrize("state", [{"disabled": False, "progress": {}}, {"disabled": True}])
+@pytest.mark.parametrize("state", [{"disabled": False, "stats": {}}, {"disabled": True}])
 def test_descriptor_removal_requires_retirement_in_the_deleting_transaction(state):
     db = client()
     definition = {"target": "descriptor", "class": "Faces",
@@ -143,10 +143,10 @@ def test_descriptor_removal_reports_a_failed_retirement_check():
     assert db.query.call_count == 2
 
 
-def test_index_normalization_preserves_new_metadata_progress_and_endpoints():
+def test_index_normalization_preserves_new_metadata_stats_and_endpoints():
     definition = {"target": "descriptor", "class": "Faces", "property": "_blob",
                   "kind": "flat", "params": {"dimensions": 8},
-                  "metadata": {"model": "v1"}, "progress": {"generation": 3}}
+                  "metadata": {"model": "v1"}, "stats": {"generation": 3}}
     assert Utils._parse_indexes([definition]) == [definition]
     edge = {"target": {"src": "image", "dst": "entity"},
             "class": {"src": "Assets", "connection": "owns", "dst": "Customers"},

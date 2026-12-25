@@ -265,7 +265,7 @@ The helpers use a descriptor class and its native vector indexes. The
 work on descriptor classes. Pass index properties in `metadata` and select the
 class with `FindDescriptor.with_class`. When multiple index configurations
 exist, pass the engine and metric to select one. Native index results include
-metadata, progress and endpoint selectors.
+metadata, stats and endpoint selectors.
 
 `Utils.get_schema()` returns the server's schema, with `nodes` and `edges`
 arrays. Type-qualified selectors such as `image:Photos` distinguish identically

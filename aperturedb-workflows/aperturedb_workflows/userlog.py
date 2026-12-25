@@ -3,6 +3,7 @@
 import argparse
 
 from aperturedb.CommonLibrary import create_connector, execute_query
+from aperturedb.ServerCompatibility import is_legacy
 
 
 def main(args):
@@ -11,7 +12,9 @@ def main(args):
     query = [dict(UserLogMessage=dict(
         type=args.level, text=" ".join(args.text)))]
     try:
-        execute_query(db, query, raise_on_error=True)
+        # Only ApertureDB 0.20 has a user log.
+        if is_legacy(db):
+            execute_query(db, query, raise_on_error=True)
     finally:
         db.close()
 
