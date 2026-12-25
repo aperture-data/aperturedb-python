@@ -1057,22 +1057,6 @@ class Utils(object):
             logger.exception("Could not remove all objects")
             return False
 
-    def user_log_message(self, message: str, level: str = "INFO") -> None:
-        """
-        Log a message to the user log of an ApertureDB 0.20.0 server.
-
-        This is useful because it can later be seen in Grafana, not only as log entries in the ApertureDB
-        Logging dashboard, but also as event markers in the ApertureDB Status dashboard.
-
-        Args:
-            message (str): The message to log.
-            level (str): The level of the message. Default is "INFO".
-        """
-        assert level in ["INFO", "WARNING",
-                         "ERROR"], f"Invalid log level: {level}"
-        q = [{"UserLogMessage": {"text": message, "type": level}}]
-        self.execute(q)
-
     def generate_token(self):
         gen_token_cmd = [{"GenerateToken": {}}]
         response, _ = self.execute(gen_token_cmd)
