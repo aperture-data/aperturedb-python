@@ -54,30 +54,6 @@ def execute(command: CommandTypes,
     available_commands[command]()
 
 
-class LogLevel(str, Enum):
-    INFO = "INFO"
-    WARNING = "WARNING"
-    ERROR = "ERROR"
-
-
-@app.command()
-def log(
-    message: Annotated[str, typer.Argument(help="The message to log")],
-    level: LogLevel = LogLevel.INFO
-):
-    """
-    Log a message to the user log.
-
-    This is useful because it can later be seen in Grafana, not only as log entries in the
-    ApertureDB Logging dashboard, but also as event markers in the ApertureDB Status dashboard.
-    """
-    from aperturedb.Utils import Utils
-    from aperturedb.CommonLibrary import create_connector
-
-    utils = Utils(create_connector())
-    utils.user_log_message(message, level=level.value)
-
-
 @app.command()
 def visualize_schema(
     filename: str = "schema",

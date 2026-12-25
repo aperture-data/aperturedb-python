@@ -44,7 +44,6 @@ wf-argparse = "aperturedb_workflows.wf_argparse:main"
 wf-status = "aperturedb_workflows.status_tools:main"
 wf-status-server = "aperturedb_workflows.status_server:main"
 wf-log-processor = "aperturedb_workflows.log_processor:app"
-wf-userlog = "aperturedb_workflows.userlog:run"
 wf-slack-alert = "aperturedb_workflows.slack_alert:run"
 
 [tool.setuptools]

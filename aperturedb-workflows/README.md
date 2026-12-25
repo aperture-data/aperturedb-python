@@ -49,7 +49,6 @@ server as workflow errors. An application can replace the default
 | `wf-argparse` | Validate and print a value or environment variable |
 | `wf-status` | Report progress, phases and errors to the status server |
 | `wf-log-processor` | Run a command and report the `Progress:` lines it writes to stderr |
-| `wf-userlog` | Write a user log message to an ApertureDB 0.20.0 database |
 | `wf-slack-alert` | Post a Slack message |
 | `wf-status-server` | Status server started by `wf-start` |
 

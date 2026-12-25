@@ -18,7 +18,6 @@ ENVIRONMENT=$(wf-argparse --type environment --envar ENVIRONMENT --default devel
 KEEP_PREV_OUTPUT=$(wf-argparse --type bool --envar KEEP_PREV_OUTPUT --default false)
 RUN_NAME=$(wf-argparse --type shell_safe --envar RUN_NAME --default "unspecified_app_run")
 APP_NAME=$(wf-argparse --type shell_safe --envar APP_NAME --default "unspecified_app")
-USERLOG_MSG=$(wf-argparse --type bool --envar USERLOG_MSG --default true)
 PUSH_TO_S3=$(wf-argparse --type bool --envar PUSH_TO_S3 --default false)
 POST_TO_SLACK=$(wf-argparse --type bool --envar POST_TO_SLACK --default false)
 HAS_DB_INFO=$(wf-argparse --type bool --envar HAS_DB_INFO --default true)
@@ -168,10 +167,6 @@ app_error() {
 run_app() {
     trap app_error ERR
 
-    if [ "${USERLOG_MSG}" == true ]; then
-        wf-userlog --info "Starting App ${APP_NAME} - Run: ${RUN_NAME}."
-    fi
-
     GRAFANA_START_TIME=$(($(date '+%s') * 1000))
 
     start=`date +%s`
@@ -201,10 +196,6 @@ run_app() {
 
     adb utils execute summary >> db_summary_after.log
     diff db_summary_before.log db_summary_after.log >> db_summary_diff.log || true
-
-    if [ "${USERLOG_MSG}" == true ]; then
-        wf-userlog --info "Done App ${APP_NAME} - Run: ${RUN_NAME}."
-    fi
 
     date >> $LOGFILE
 
