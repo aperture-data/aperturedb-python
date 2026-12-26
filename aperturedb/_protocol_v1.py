@@ -51,7 +51,7 @@ def negotiate(connection, use_ssl):
     if first == hello[0] and source.exact(len(hello)) == hello:
         return True
     if not use_ssl and first == 0:
-        # A v3 plaintext listener rejects the hello as an invalid frame.
+        # A v4 plaintext listener rejects the hello as an invalid frame.
         with native_response(source, 4096, lambda _: None) as response:
             if (response.header.get("code") == "invalid_request" and
                     response.header["outcome"] == "rejected" and
@@ -84,6 +84,16 @@ def query(connection, source, query_str, blobs, token, limit, release):
     except DecodeError as error:
         raise ProtocolError("Invalid protobuf response") from error
     return _response(_decode(message.json), message.blobs, release)
+
+
+def http_files(query_str, blobs, limit):
+    array = query_str.encode("utf-8")
+    if len(array) + sum(map(len, blobs)) > limit:
+        raise ValueError("Query exceeds the configured message size limit")
+    files = [('query', (None, array, 'application/json'))]
+    files.extend(('blobs', ('blobs', blob, 'application/octet-stream'))
+                 for blob in blobs)
+    return files
 
 
 def http_response(response, limit, release):
@@ -149,6 +159,15 @@ def _results(metadata):
     return failure or {"version": VERSION, "status": 200, "outcome": "applied"}, metadata
 
 
+class _BufferedBlob(io.BytesIO):
+    """A v1 blob is complete once the containing envelope has been decoded."""
+
+    exact = io.BytesIO.read
+
+    def successful_bytes(self, size):
+        return self.tell()
+
+
 def _response(metadata, blobs, release):
     """Represent transaction errors without guessing a command or commit outcome."""
     header, metadata = _results(metadata)
@@ -166,7 +185,7 @@ def _response(metadata, blobs, release):
 
     def next_blob():
         data = next(remaining)
-        return ResponseBlob(result, len(data), io.BytesIO(data).read, completed)
+        return ResponseBlob(result, len(data), _BufferedBlob(data), completed)
 
     result._next_blob = next_blob
     if not count:

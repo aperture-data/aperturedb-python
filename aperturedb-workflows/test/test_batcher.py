@@ -9,7 +9,7 @@ from aperturedb.types import QueryResults
 from aperturedb_workflows.batcher import SymbolicBatcher
 
 
-APPLIED = {"version": 3, "status": 200, "outcome": "applied"}
+APPLIED = {"version": 4, "status": 200, "outcome": "applied"}
 
 
 def test_incomplete_input_cannot_use_the_next_inputs_blob():
@@ -25,9 +25,9 @@ def test_incomplete_input_cannot_use_the_next_inputs_blob():
 
 @pytest.mark.parametrize("response, index, code", [
     (QueryResults([{"FindEntity": None}, {"AddBlob": {"status": -1, "info": "Query failed."}}],
-                  {"version": 3, "status": 422, "outcome": "rejected", "code": "invalid_command"}),
+                  {"version": 4, "status": 422, "outcome": "rejected", "code": "invalid_command"}),
      1, "invalid_command"),
-    (QueryResults([], {"version": 3, "status": 500, "outcome": "unknown",
+    (QueryResults([], {"version": 4, "status": 500, "outcome": "unknown",
                        "code": "write_unconfirmed"}), None, "write_unconfirmed"),
     (QueryResults([{"FindEntity": {"status": 0}},
                    {"AddBlob": {"status": 4, "info": "Result too large."}}],

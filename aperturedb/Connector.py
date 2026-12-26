@@ -29,7 +29,6 @@ from typing import Optional, Any, Iterator
 import sys
 import os
 import socket
-import struct
 import time
 import json
 import ssl
@@ -46,11 +45,11 @@ from contextlib import contextmanager
 from aperturedb import _protocol_v1
 from aperturedb._query_wire import (
     BufferedInput, ProtocolError, QueryResponse, PROTOCOL_VERSION, PREFIX, MAX_HEADER,
-    MAX_BLOBS, native_response)
+    RequestBody, native_response)
 from aperturedb.Configuration import Configuration, PERSONAL_TOKEN_PREFIX
 from aperturedb.LoggingUtils import censor_tokens
-from aperturedb.types import Blobs, QueryResults
-from aperturedb.QueryError import QueryError, QueryInput, command_result, is_error_status
+from aperturedb.types import OutputBlobs, QueryResults
+from aperturedb.QueryError import IncompleteBlobError, QueryError, QueryInput, command_result, is_error_status
 
 logger = logging.getLogger(__name__)
 
@@ -518,18 +517,13 @@ class Connector(object):
         if token:
             metadata["token"] = token
         header = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
-        array = query_str.encode("utf-8")
-        size = PREFIX.size + len(header) + len(array) + \
-            sum(8 + len(blob) for blob in blobs)
-        if (len(blobs) > MAX_BLOBS or size > limit or len(header) > MAX_HEADER
-                or not 2 <= len(array) <= 0xffffffff):
-            raise ValueError(
-                "Invalid query size or configured message size limit exceeded")
-        prefix = PREFIX.pack(len(header), len(array), len(blobs))
-        self.conn.sendall(prefix + header + array)
-        for blob in blobs:
-            self.conn.sendall(struct.pack('!Q', len(blob)))
-            self.conn.sendall(blob)
+        if len(header) > MAX_HEADER:
+            raise ValueError("Query header exceeds its size limit")
+        body = RequestBody(query_str, blobs, limit - PREFIX.size - len(header))
+        prefix = PREFIX.pack(len(header), len(body.array), len(blobs))
+        self.conn.sendall(prefix + header + body.array)
+        for piece in body.blob_records():
+            self.conn.sendall(piece)
         return native_response(self._wire_input, limit, release)
 
     def _open_query_stream(self, query, blob_array=None) -> QueryResponse:
@@ -595,7 +589,16 @@ class Connector(object):
         # Session rejection can be retried by query(); uncertain transport
         # failures cannot. Even sendall() may have delivered a committed write.
         with self._open_query_stream(query, blob_array) as response:
-            return response.json, [blob.read() for blob in response.blobs]
+            output = []
+            for blob in response.blobs:
+                if isinstance(blob, dict):
+                    output.append(blob)
+                    continue
+                try:
+                    output.append(blob.read())
+                except IncompleteBlobError as error:
+                    output.append(error.response)
+            return response.json, output
 
     @contextmanager
     def query_stream(self, q, blobs=None) -> Iterator[QueryResponse]:
@@ -606,23 +609,36 @@ class Connector(object):
             blobs (list[bytes], optional): Ordered input blobs.
 
         Yields:
-            QueryResponse: JSON metadata and ordered ``ResponseBlob`` objects.
+            QueryResponse: Metadata and ordered ``ResponseBlob`` objects or error dicts.
 
         Example:
             ```python
+            from aperturedb.QueryError import IncompleteBlobError
+
             with db.query_stream(query) as result:
                 print(result.json)
                 for blob in result.blobs:
-                    for chunk in blob.iter_chunks():
-                        output.write(chunk)
+                    if isinstance(blob, dict):
+                        print(blob["info"])
+                        continue
+                    try:
+                        data = blob.read()
+                    except IncompleteBlobError as error:
+                        print(error.response)
+                        continue
+                    output.write(data)
             ```
 
-        Consume each blob before advancing to the next. Exiting with unread
-        bytes closes the connection. A late storage or network error raises
-        ``ConnectionError``; valid JSON alone does not mean the response is
-        complete. Exhaust ``result.blobs`` even when no blobs are expected,
-        so the response terminator is checked. Another query is rejected while a stream
-        remains active. Clone the connector for concurrent work.
+        A blob error is a dict with ``status`` -1 and an ``info`` message.
+        Its slot is already consumed. Chunks are provisional until the final
+        read checks ``blob.successful_bytes``. On a partial blob, ``read()``
+        and ``iter_chunks()`` raise ``IncompleteBlobError``. Discard any chunks
+        for that blob and continue to the next. Read each binary blob before
+        advancing. Exiting with unread bytes closes the connection. An
+        interrupted transfer raises ``ConnectionError``. Exhaust ``result.blobs``
+        to check the response terminator even when no blobs are expected.
+        Another query is rejected while a stream remains active. Clone the
+        connector for concurrent work.
 
         Queries are never replayed after uncertain transport failures.
         """
@@ -656,7 +672,7 @@ class Connector(object):
                 self.last_query_time = time.time() - started
                 self.last_query_timestamp = datetime.now()
 
-    def query(self, q, blobs=None) -> tuple[QueryResults, Blobs]:
+    def query(self, q, blobs=None) -> tuple[QueryResults, OutputBlobs]:
         """
         Execute a query, authenticating or renewing the shared session as needed.
 
@@ -675,7 +691,10 @@ class Connector(object):
             ConnectionError: Fatal error, connection to server lost
 
         Returns:
-            A pair of ordered results and output blobs. Read query metadata on
+            A pair of ordered results and output blobs. Each blob is bytes or,
+            if delivery failed, a dict with ``status`` -1 and an ``info`` message.
+            Partial deliveries also include ``size`` and ``successful_bytes``.
+            Later blobs retain their original positions. Read query metadata on
             results.header or self.response_header. A successful command
             inside a rolled-back transaction does not imply a saved change.
         """

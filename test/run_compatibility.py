@@ -69,7 +69,7 @@ def read_endpoints():
     return endpoints
 
 
-def wait_for_endpoint(endpoint, protocol_version=3):
+def wait_for_endpoint(endpoint, protocol_version=4):
     """Wait for an authenticated query to reach the database through the gateway."""
     from aperturedb.Connector import Connector
     from aperturedb.ConnectorRest import ConnectorRest

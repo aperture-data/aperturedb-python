@@ -34,8 +34,7 @@ from aperturedb import _protocol_v1
 from aperturedb.Connector import Connector
 from aperturedb.Configuration import Configuration
 from aperturedb._query_wire import (
-    BufferedInput, ProtocolError, PROTOCOL_VERSION, http_metadata, MAX_BLOBS,
-    CHUNK_SIZE, multipart_response)
+    ProtocolError, PROTOCOL_VERSION, RequestBody, http_response)
 
 
 class ConnectorRest(Connector):
@@ -94,34 +93,23 @@ class ConnectorRest(Connector):
             self.http_session = None
         super().close()
 
-    def _http_input(self, response):
-        chunks = iter(response.iter_content(chunk_size=CHUNK_SIZE))
-
-        def receive(_):
-            for chunk in chunks:
-                if chunk:
-                    return chunk
-            return b''
-
-        return BufferedInput(receive)
-
     def _post(self, query_str, blobs, *, discover=False):
-        array = query_str.encode("utf-8")
-        if (not 2 <= len(array) <= 0xffffffff or len(blobs) > MAX_BLOBS or
-                len(array) + sum(map(len, blobs)) > self._message_limit()):
-            raise ValueError(
-                "Invalid query size or configured message size limit exceeded")
-        headers = {"ApertureDB-Version": str(PROTOCOL_VERSION),
-                   "ApertureDB-Array-Size": str(len(array)),
-                   "ApertureDB-Blob-Count": str(len(blobs))}
+        headers = {}
         session = self.shared_data.session
         if not discover and session is not None:
             headers['Authorization'] = "Bearer " + session.session_token
-        files = [('query', (None, array, 'application/json'))]
-        files.extend(('blobs', ('blobs', blob, 'application/octet-stream'))
-                     for blob in blobs)
+        if self._protocol_version == _protocol_v1.VERSION:
+            payload = {"files": _protocol_v1.http_files(
+                query_str, blobs, self._message_limit())}
+        else:
+            body = RequestBody(query_str, blobs, self._message_limit())
+            headers.update({"Content-Type": "application/json",
+                            "ApertureDB-Version": str(PROTOCOL_VERSION),
+                            "ApertureDB-Array-Size": str(len(body.array)),
+                            "ApertureDB-Blob-Count": str(len(blobs))})
+            payload = {"data": body}
         return self.http_session.post(
-            self.url, headers=headers, files=files, stream=True,
+            self.url, headers=headers, **payload, stream=True,
             allow_redirects=False, timeout=10 if discover else None,
             verify=(self.config.ca_cert or True) if self.use_ssl and self.config.verify_hostname else False)
 
@@ -137,9 +125,7 @@ class ConnectorRest(Connector):
 
         if self._protocol_version == _protocol_v1.VERSION:
             return _protocol_v1.http_response(response, self._message_limit(), finished)
-        metadata = http_metadata(response)
-        return multipart_response(self._http_input(response), response.headers.get('Content-Type', ''),
-                                  self._message_limit(), finished, *metadata)
+        return http_response(response, self._message_limit(), finished)
 
     def _start_query_response(self, query_str, blobs, release):
         response = self._post(query_str, blobs)
@@ -152,13 +138,16 @@ class ConnectorRest(Connector):
     def _connect(self):
         if self.http_session is None:
             self.http_session = requests.Session()
-        # An empty command array cannot authenticate or mutate the database.
-        # Only a complete database response identifies the endpoint.
+        # Probe with an empty query before sending credentials or user commands.
+        # A bare 400 warrants a v1 probe, never a retry of an actual query.
+        self._protocol_version = PROTOCOL_VERSION
         response = self._post("[]", [], discover=True)
+        if response.status_code == 400 and not any(
+                key.lower().startswith("aperturedb-") for key in response.headers):
+            response.close()
+            self._protocol_version = _protocol_v1.VERSION
+            response = self._post("[]", [], discover=True)
         try:
-            self._protocol_version = (PROTOCOL_VERSION if any(
-                key.lower().startswith("aperturedb-") for key in response.headers)
-                else _protocol_v1.VERSION)
             with self._read_http_response(response, lambda _: None) as stream:
                 if next(stream.blobs, None) is not None:
                     raise ProtocolError(

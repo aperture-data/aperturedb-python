@@ -1,70 +1,46 @@
-/* A small browser example for ApertureDB 1.0. Binary response values stay raw. */
+/* A browser example for ApertureDB query protocol version 4. */
+const PROTOCOL_VERSION = 4;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const utf8 = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-const ascii = value => Uint8Array.from(value, character => character.charCodeAt(0));
-const matches = (bytes, offset, expected) => offset + expected.length <= bytes.length &&
-    expected.every((byte, index) => bytes[offset + index] === byte);
 
-function find(bytes, expected, start) {
-    for (let offset = start; offset <= bytes.length - expected.length; ++offset) {
-        if (matches(bytes, offset, expected)) return offset;
+function decodeBody(bytes, arraySize, blobCount) {
+    if (arraySize < 2 || arraySize + 16 * blobCount > bytes.byteLength) {
+        throw new Error('Invalid response dimensions.');
     }
-    throw new Error('Incomplete multipart response.');
-}
-
-function decodeMultipart(bytes, contentType, arraySize, blobCount) {
-    const match = contentType.match(/;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i);
-    const boundary = match && (match[1] || match[2]);
-    if (!boundary || boundary.length > 70 || !/^[\x21-\x7e]+$/.test(boundary)) {
-        throw new Error('Invalid multipart boundary.');
-    }
-    const delimiter = ascii(`--${boundary}`);
-    const crlf = ascii('\r\n');
-    let offset = 0, json;
+    const json = JSON.parse(utf8(bytes.subarray(0, arraySize)));
+    if (!Array.isArray(json)) throw new Error('Expected a result array.');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const blobs = [];
-    while (true) {
-        if (!matches(bytes, offset, delimiter)) throw new Error('Invalid multipart delimiter.');
-        offset += delimiter.length;
-        if (matches(bytes, offset, ascii('--'))) {
-            offset += 2;
-            if (matches(bytes, offset, crlf)) offset += 2;
-            if (json === undefined || blobs.length !== blobCount || offset !== bytes.length) throw new Error('Incomplete multipart response.');
-            return { json, blobs };
+    let offset = arraySize;
+    for (let i = 0; i < blobCount; ++i) {
+        if (offset + 16 > bytes.byteLength) throw new Error('Incomplete blob record.');
+        const length = view.getBigInt64(offset);
+        offset += 8;
+        const size = Number(length < 0n ? -length : length);
+        if (!Number.isSafeInteger(size) || size > bytes.byteLength - offset - 8) {
+            throw new Error('Invalid blob length.');
         }
-        if (!matches(bytes, offset, crlf)) throw new Error('Invalid multipart separator.');
-        offset += 2;
-        const end = find(bytes, ascii('\r\n\r\n'), offset);
-        if (end - offset > 16384) throw new Error('Multipart headers are too large.');
-        const headers = {};
-        for (const line of utf8(bytes.subarray(offset, end)).split('\r\n')) {
-            const colon = line.indexOf(':');
-            const key = line.slice(0, colon).trim().toLowerCase();
-            if (colon <= 0 || key in headers) throw new Error('Invalid multipart header.');
-            headers[key] = line.slice(colon + 1).trim();
-        }
-        offset = end + 4;
-        if (json === undefined) {
-            if (headers['content-type'] !== 'application/json') throw new Error('Expected JSON metadata first.');
-            const jsonEnd = offset + arraySize;
-            if (!matches(bytes, jsonEnd, crlf) ||
-                ('content-length' in headers && headers['content-length'] !== String(arraySize))) {
-                throw new Error('Invalid JSON byte count.');
+        const payload = bytes.subarray(offset, offset + size);
+        offset += size;
+        const count = view.getBigUint64(offset);
+        offset += 8;
+        if (length < 0n) {
+            if (size > 4096 || count !== 0n) throw new Error('Invalid blob error record.');
+            const error = JSON.parse(utf8(payload));
+            if (error?.status !== -1 || typeof error.info !== 'string' || !error.info || Object.keys(error).length !== 2) {
+                throw new Error('Invalid blob error.');
             }
-            json = JSON.parse(utf8(bytes.subarray(offset, jsonEnd)));
-            if (!Array.isArray(json)) throw new Error('Expected a result array.');
-            offset = jsonEnd + 2;
+            blobs.push(error);
+        } else if (count > length) {
+            throw new Error('Invalid successful byte count.');
+        } else if (count < length) {
+            blobs.push({ status: -1, info: 'Incomplete blob', successful_bytes: Number(count), size });
         } else {
-            if (headers['content-type'] !== 'application/octet-stream' || !/^\d+$/.test(headers['content-length'] || '')) {
-                throw new Error('Binary parts require an exact Content-Length.');
-            }
-            const size = Number(headers['content-length']);
-            if (!Number.isSafeInteger(size) || size > bytes.length - offset) throw new Error('Incomplete binary part.');
-            blobs.push(bytes.subarray(offset, offset + size));
-            offset += size;
-            if (!matches(bytes, offset, crlf)) throw new Error('Incomplete binary part.');
-            offset += 2;
+            blobs.push(payload);
         }
     }
+    if (offset !== bytes.byteLength) throw new Error('Trailing response bytes.');
+    return { json, blobs };
 }
 
 const responseFields = new Set(['version', 'array-size', 'blob-count', 'outcome', 'code', 'expected-blobs', 'received-blobs']);
@@ -81,12 +57,12 @@ function decodeReply(bytes, headers, status) {
         if (!/^\d{1,10}$/.test(raw) || Number(raw) > 0xffffffff) throw new Error('Invalid ' + name);
         return Number(raw);
     };
-    if (value('Version') !== '3') throw new Error('Expected ApertureDB protocol version 3.');
+    if (value('Version') !== String(PROTOCOL_VERSION)) throw new Error('Unexpected ApertureDB protocol version.');
     const type = headers.get('content-type') || '';
-    if (!/^multipart\/mixed(?:\s*;|$)/i.test(type)) throw new Error('Expected a multipart response.');
+    if (type.split(';')[0].trim().toLowerCase() !== 'application/json') throw new Error('Expected application/json.');
     const outcome = value('Outcome');
     const code = value('Code');
-    const header = { version: 3, status, outcome };
+    const header = { version: PROTOCOL_VERSION, status, outcome };
     if (status === 200) {
         if (outcome !== 'applied' || code !== null) throw new Error('Invalid success header.');
     } else {
@@ -104,7 +80,7 @@ function decodeReply(bytes, headers, status) {
     }
     const count = uint('Blob-Count');
     if (count >= 1 << 24) throw new Error('Invalid blob count.');
-    return { header, ...decodeMultipart(bytes, type, uint('Array-Size'), count) };
+    return { header, ...decodeBody(bytes, uint('Array-Size'), count) };
 }
 
 async function readResponse(response) {
@@ -132,14 +108,18 @@ async function readResponse(response) {
 }
 
 async function postQuery(url, query, blobs, token) {
-    const body = new FormData();
-    const array = JSON.stringify(query);
-    body.append('query', array);
+    const array = new TextEncoder().encode(JSON.stringify(query));
+    const parts = [array];
     for (const file of blobs) {
-        body.append('blobs', new Blob([file], { type: 'application/octet-stream' }), 'blobs');
+        const payload = file instanceof Blob ? file : new Blob([file]);
+        const length = new DataView(new ArrayBuffer(8));
+        length.setBigUint64(0, BigInt(payload.size));
+        parts.push(length, payload);
     }
-    const headers = { 'ApertureDB-Version': '3',
-        'ApertureDB-Array-Size': String(new TextEncoder().encode(array).byteLength), 'ApertureDB-Blob-Count': String(blobs.length) };
+    // Fetch computes Content-Length from the composed Blob.
+    const body = new Blob(parts, { type: 'application/json' });
+    const headers = { 'Content-Type': body.type, 'ApertureDB-Version': String(PROTOCOL_VERSION),
+        'ApertureDB-Array-Size': String(array.byteLength), 'ApertureDB-Blob-Count': String(blobs.length) };
     if (token) headers.Authorization = `Bearer ${token}`;
     // Redirects can replay a write. Failed requests require an explicit user action.
     const response = await fetch(url, { method: 'POST', headers, body, redirect: 'error' });
@@ -190,6 +170,10 @@ function setupExample() {
         const preview = document.getElementById('preview');
         preview.replaceChildren();
         for (const bytes of reply.blobs) {
+            if (bytes.status === -1) {
+                show(bytes);
+                continue;
+            }
             const image = document.createElement('img');
             const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
             image.onload = () => URL.revokeObjectURL(url);
@@ -233,4 +217,4 @@ function setupExample() {
 }
 
 if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', setupExample);
-if (typeof module !== 'undefined') module.exports = { decodeMultipart, decodeReply, postQuery, checkReply };
+if (typeof module !== 'undefined') module.exports = { decodeReply, postQuery, checkReply };

@@ -29,7 +29,7 @@ class TestBadResponses():
                           "status": 2} if i % 2 == 0 else {"status": 0}
                 response.append({"AddImage": result})
 
-            return QueryResults(response, {"version": 3, "status": 200, "outcome": "applied"}), []
+            return QueryResults(response, {"version": 4, "status": 200, "outcome": "applied"}), []
         monkeypatch.setattr(Connector, "_query", test_response_half_exist)
         monkeypatch.setattr(ParallelLoader, "get_existing_indices", lambda x: {
                             "entity": {"_Image": {"id"}}})
@@ -52,7 +52,7 @@ class TestBadResponses():
             results = [{"AddImage": None} for _ in query]
             results[0]["AddImage"] = {
                 "info": "Expected one match, found two.", "status": 3}
-            return QueryResults(results, {"version": 3, "status": 409, "outcome": "rolled_back",
+            return QueryResults(results, {"version": 4, "status": 409, "outcome": "rolled_back",
                                           "code": "unexpected_count"}), []
 
         monkeypatch.setattr(Connector, "_query", test_response_half_non_unique)
@@ -79,7 +79,7 @@ class TestBadResponses():
             # generate a response from the server which is not the expected Auth result.
             # _query returns the server response json and an array of blobs.
             return QueryResults([{"Authenticate": {"info": "Login failed.", "status": -1}}],
-                                {"version": 3, "status": 401, "outcome": "rejected",
+                                {"version": 4, "status": 401, "outcome": "rejected",
                                  "code": "unauthenticated"}), []
 
         monkeypatch.setattr(Connector, "_query", failed_auth_query)

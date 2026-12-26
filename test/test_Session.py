@@ -197,7 +197,7 @@ class TestSession():
         # simulate session invalidation
         original_query = db._query
         enable_mock = True
-        rejection = QueryResults([], {"version": 3, "status": 401,
+        rejection = QueryResults([], {"version": 4, "status": 401,
                                       "outcome": "rejected", "code": "token_expired"})
 
         def mock_refresher(query, blobs=None):

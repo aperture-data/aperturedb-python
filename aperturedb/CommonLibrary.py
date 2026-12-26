@@ -14,7 +14,7 @@ import json
 from aperturedb.Configuration import Configuration
 from aperturedb.Connector import Connector
 from aperturedb.ConnectorRest import ConnectorRest
-from aperturedb.types import Blobs, CommandResponses, Commands
+from aperturedb.types import Blobs, CommandResponses, Commands, OutputBlobs
 from aperturedb.QueryError import QueryError, QueryInput, command_result, is_error_status
 
 logger = logging.getLogger(__name__)
@@ -387,12 +387,13 @@ def execute_query(client: Connector, query: Commands, blobs: Optional[Blobs] = N
                   strict_response_validation: bool = False,
                   error_handler: Optional[Callable[[QueryError], None]] = None, *,
                   batch: Optional[QueryBatch] = None,
-                  raise_on_error: bool = False) -> Tuple[int, CommandResponses, Blobs]:
+                  raise_on_error: bool = False) -> Tuple[int, CommandResponses, OutputBlobs]:
     """Execute one request, returning its result code, response and output blobs.
 
     The result is 0 for accepted command statuses, 1 for a request error and
-    2 for an array containing unexpected command statuses. A result code
-    alone cannot tell you whether a write was saved.
+    2 for unexpected command statuses or failed output blobs. Blob errors
+    occupy their original positions in the output. A result code alone cannot
+    tell you whether a write was saved.
 
     The error handler receives one QueryError per failure. The response
     handler receives the commands, input blobs, responses, output blobs and
@@ -464,6 +465,15 @@ def execute_query(client: Connector, query: Commands, blobs: Optional[Blobs] = N
         return 1, response, output
 
     result = 0
+
+    def report_item(detail, item, index, start, blob_index=None):
+        nonlocal result
+        result = 2
+        batch.failed.add(item.index)
+        error = QueryError(detail, command_index=index, item=item, blob_index=blob_index,
+                           input_command_index=index - start, set_index=set_index)
+        report(error.with_header(header) if header else error)
+
     start = 0
     for item in batch.inputs:
         stop = start + len(item.query)
@@ -472,14 +482,14 @@ def execute_query(client: Connector, query: Commands, blobs: Optional[Blobs] = N
             detail = next(iter(entry.values()))
             status = detail["status"]
             if is_error_status(status) or status not in success_statuses:
-                result = 2
-                batch.failed.add(item.index)
-                error = QueryError(detail, command_index=index, item=item,
-                                   input_command_index=index - start, set_index=set_index)
-                report(error.with_header(header) if header else error)
+                report_item(detail, item, index, start)
             else:
                 batch.succeeded_commands += 1
             batch.objects_existed += status == 2
+            for position in range(offsets[index], offsets[index + 1]):
+                blob = output[position]
+                if isinstance(blob, dict):
+                    report_item(blob, item, index, start, position)
 
         if start < stop and response_handler is not None:
             group, blobs = response_slice(

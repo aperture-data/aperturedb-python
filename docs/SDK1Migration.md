@@ -6,14 +6,14 @@ sidebar_position: 1
 
 # Connections, queries and streaming
 
-Python SDK 1.0.2 supports ApertureDB 0.20.0 and 1.0.0. Install with
+Python SDK 1.0.2 supports ApertureDB 0.20.0 and servers using query protocol v4. Install with
 `pip install -U "aperturedb==1.0.2.*"`. The SDK detects the server before
 authentication. Check `client.protocol_version` for the selected protocol.
 
 | Server | Native transport | HTTP response | Session renewal |
 | --- | --- | --- | --- |
 | 0.20.0 | Hello v1 and protobuf | JSON with base64 blobs | Refresh token |
-| 1.0.0 | Direct TLS and protocol v3 | Multipart with binary blobs | Sign in again |
+| Protocol v4 | Direct TLS and protocol v4 | JSON array followed by binary records | Sign in again |
 
 
 Use `Connector` for native TCP with TLS or `ConnectorRest` for HTTPS.
@@ -40,7 +40,37 @@ the server's message in `header["info"]`. Check what was saved before retrying.
 Only an explicit session rejection allows automatic renewal and retry.
 The `token_lifetime` option and signed tokens require server 1.0.0.
 
-On 1.0.0, both native and HTTP connections read the declared number of UTF-8 bytes
+### Protocol v4 file results
+
+Each entry in `output_blobs` is a `bytes` object, including `b""` for an
+empty file, or an error dict such as
+`{"status": -1, "info": "Could not prepare blob."}`. An error occupies
+one position. Later files retain their original indices. Check each entry
+even when `last_query_ok()` is true because that method checks the query
+and command statuses.
+
+If the server starts sending a file and then cannot read the rest, it pads
+the remaining bytes with zeros. The SDK checks the successful byte count at
+the end of the file and returns a dict such as
+`{"status": -1, "info": "Incomplete blob", "successful_bytes": 48, "size": 100}`.
+The padded bytes are discarded.
+
+Both transports use signed 64-bit response lengths. The absolute value of
+a negative length gives the byte length of a UTF-8 JSON error object,
+up to 4,096 bytes. Every output slot ends with an unsigned 64-bit count of
+successful bytes, zero for an error or an empty file. Both fields use
+big-endian byte order.
+
+HTTP queries and replies use `application/json`. Read
+`ApertureDB-Array-Size` bytes of UTF-8 JSON followed by exactly
+`ApertureDB-Blob-Count` binary records. Both headers are required even
+with zero blobs. Only a zero-blob body can be parsed in full as JSON.
+Each input record is an unsigned 64-bit big-endian size followed by raw
+bytes. Clients must send `Content-Length` for the entire POST body.
+Responses can stream without a total length. Check HTTP completion after
+the last record before treating the response as complete.
+
+Both native and HTTP connections read the declared number of UTF-8 bytes
 for the result array, including surrounding whitespace. The SDK preserves
 integers, including signed and unsigned 64-bit
 values, as Python `int` objects. It returns numbers written with a decimal
@@ -79,7 +109,7 @@ For example, if the second command requires a unique match and finds none,
 the header can be
 
 ```json
-{"version":3,"status":409,"outcome":"rolled_back","code":"unexpected_count"}
+{"version":4,"status":409,"outcome":"rolled_back","code":"unexpected_count"}
 ```
 
 The array preserves the first command's result. Its insert was undone.
@@ -128,8 +158,8 @@ skipped. Slicing an SDK generator retains its source positions. For example,
 `generator[2:8:2][::-1]` reports input indices 6, 4 and 2, including through
 transformers. A plain Python list supplied to the loader starts at 0.
 
-A generator can define `error_handler(self, error)`. Each rejected request
-or unexpected command status produces one `QueryError`. A request error
+A generator can define `error_handler(self, error)`. Each rejected request,
+unexpected command status or failed output blob produces one `QueryError`. A request error
 without a reliable command position has no input position. Its `query` and
 `blobs` contain the submitted batch. When the position is known, they contain
 the original failed item. Avoid logging payloads that contain sensitive data.
@@ -145,6 +175,12 @@ Use `blobs_start`, `_blob_index` and `_blobs_start` directly with that
 callback's blob list. The raw response retains positions in the full
 request's output. A failure's `command_index` always refers to the submitted
 command array.
+
+For a failed output blob, `error.blob_index` gives its zero-based index in
+the full response. The response handler receives the error dict alongside
+the other files for that input. `execute_query()` returns code 2 for blob
+errors and retains all output slots. With `raise_on_error=True` it raises
+`QueryError` after reading the response. Blob failures never trigger a retry.
 
 If the SDK cannot prepare an input, the error identifies the input and,
 when available, its local command. No request was sent, so the server
@@ -181,31 +217,45 @@ even when the server reports `result_unavailable`.
 The following example uses incremental delivery on 1.0.0.
 
 ```python
+from shutil import copyfileobj
+from tempfile import TemporaryFile
 from aperturedb.CommonLibrary import create_connector
+from aperturedb.QueryError import IncompleteBlobError
 
 client = create_connector()
 query = [{"FindImage": {"with_class": "Photos", "blobs": True}}]
 with client.query_stream(query) as result:
     print(result.header, result.json)
     for index, blob in enumerate(result.blobs):
-        with open(f"image-{index}.bin", "wb") as output:
-            for chunk in blob.iter_chunks():
-                output.write(chunk)
+        if isinstance(blob, dict):
+            print(index, blob["info"])
+            continue
+        with TemporaryFile() as pending:
+            try:
+                for chunk in blob.iter_chunks():
+                    pending.write(chunk)
+            except IncompleteBlobError as error:
+                print(index, error.successful_bytes, error.size)
+                continue
+            pending.seek(0)
+            with open(f"image-{index}.bin", "wb") as output:
+                copyfileobj(pending, output)
 ```
 
-JSON metadata is available immediately. Each output blob is read when the
-application advances the iterator. `blob.read()` collects one blob, while `blob.iter_chunks()` bounds
-application buffering. Finish each blob before requesting another. Exhaust the
-blob iterator, including for HTTP responses with no output blobs, to validate
-complete framing and the closing multipart boundary. Valid JSON alone does not
-mean the operation completed successfully.
+JSON metadata is available immediately. `blob.read()` collects one blob,
+while `blob.iter_chunks()` bounds application buffering. Treat every chunk
+as provisional until the final read checks the byte count. Before that check
+`blob.successful_bytes` is `None`. Afterward it equals `blob.size` on success.
+For a smaller count, the final read raises `IncompleteBlobError`. Discard any
+chunks for this file. Both `blob.error` and `error.response` contain the same
+dict that `query()` would return. Continue with the next slot.
 
-Exiting the context with unread data or receiving an incomplete blob closes the
-connection. Another query on that connector is rejected while its response is
-active. Clone the connector for concurrent work. Late storage or encoding
-failures raise `ConnectionError`. Native responses and multipart HTTP responses
-support incremental delivery.
-Some encoded media must materialize one object to determine its byte length.
+An error dict is already consumed. Finish each binary blob before requesting
+another. The SDK verifies HTTP completion after the last blob or immediately
+after a JSON-only response. A missing trailer, malformed response or
+interrupted transfer raises `ConnectionError` and closes the connection.
+Exiting the context with unread data also closes the connection. Use a cloned
+connector to run another query while a stream is active.
 
 ## Classes, descriptors and helpers
 

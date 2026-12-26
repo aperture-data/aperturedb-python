@@ -47,7 +47,7 @@ def failure(**changes):
 
 
 def rejection(names, index, status=-1, code=None, outcome="rejected"):
-    header = {"version": 3, "status": 409 if status == 3 else 422, "outcome": outcome,
+    header = {"version": 4, "status": 409 if status == 3 else 422, "outcome": outcome,
               "code": code or ("unexpected_count" if status == 3 else "invalid_command")}
     return QueryResults([{name: failure(status=status) if i == index else None}
                          for i, name in enumerate(names)], header)
@@ -91,7 +91,7 @@ def test_raw_status_checks_positive_and_negative_failures():
         assert db.check_status(db.response) == status
         assert not db.last_query_ok()
     db.response = [{"AddEntity": {"status": 2}}, {"FindEntity": {"status": 1}}]
-    db.response_header = {"status": 200, "outcome": "applied", "version": 3}
+    db.response_header = {"status": 200, "outcome": "applied", "version": 4}
     assert db.last_query_ok()
 
 
@@ -242,10 +242,10 @@ def test_invalid_blob_positions_prevent_all_callbacks(row):
     rejection(["AddEntity"] * 2, 1, status=4),
     rejection(["AddEntity"], 0),
     rejection(["AddBlob", "AddEntity"], 1),
-    QueryResults([], {"status": 500, "version": 3,
+    QueryResults([], {"status": 500, "version": 4,
                  "outcome": "unknown", "code": "write_unconfirmed"}),
     QueryResults([{"AddEntity": failure()}, {"AddEntity": failure()}],
-                 {"status": 422, "version": 3, "outcome": "rejected", "code": "invalid_command"}),
+                 {"status": 422, "version": 4, "outcome": "rejected", "code": "invalid_command"}),
 ])
 def test_replay_requires_confirmed_rejection_and_an_exact_position(detail):
     rows = Inputs([add(0), add(1)])
@@ -315,6 +315,39 @@ def test_partial_command_errors_are_reported_without_replay():
     assert loader.get_succeeded_commands() == 2
     assert loader.get_succeeded_queries() == 2
     assert loader.error_counter == 1
+
+
+def test_failed_output_blobs_keep_their_indices_and_never_replay_an_applied_batch():
+    rows = Inputs([([{"FindBlob": {"blobs": True}}], []) for _ in range(3)])
+    header = {"status": 200, "outcome": "applied", "version": 4}
+    results = QueryResults([{"FindBlob": {"status": 0, "blobs_start": start, "returned": count}}
+                            for start, count in ((0, 1), (1, 3), (4, 1))], header)
+    output = [b'first', failure(), b'next', failure(), b'last']
+    db = client((results, output))
+    loader = ParallelQuery(db)
+    loader.query(rows, numthreads=1, batchsize=3, retry_failed_batches=True)
+    assert db.query.call_count == 2
+    assert [(e.input_index, e.command_index, e.blob_index, e.outcome)
+            for e in rows.errors] == [(1, 1, 1, "applied"), (1, 1, 3, "applied")]
+    assert rows.results[0][-1] == [b'first']
+    assert rows.results[1][-1] == output[1:4]
+    assert rows.results[2][-1] == [b'last']
+    assert loader.get_succeeded_queries() == 2
+    assert loader.get_succeeded_commands() == 3
+    assert loader.error_counter == 1
+
+
+def test_execute_query_reports_blob_errors_after_delivery():
+    db = Mock()
+    query = [{"FindBlob": {"blobs": True}}]
+    results = [{"FindBlob": {"status": 0, "blobs_start": 0, "returned": 3}}]
+    output = [b'first', failure(), b'last']
+    db.query.return_value = results, output
+    assert execute_query(db, query) == (2, results, output)
+    with pytest.raises(QueryError) as caught:
+        execute_query(db, query, raise_on_error=True)
+    assert caught.value.blob_index == 1
+    assert caught.value.response is output[1]
 
 
 def test_last_rejection_is_not_replayed():

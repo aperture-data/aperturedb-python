@@ -448,7 +448,7 @@ class TypedGenerators(unittest.TestCase):
                 target = importlib.import_module(
                     'aperturedb.transformers.' + module)
                 with patch.object(target, "generate_embedding", dependency.generate_embedding):
-                    for protocol, key in ((1, 'set'), (3, 'class')):
+                    for protocol, key in ((1, 'set'), (4, 'class')):
                         client = Client()
                         client.protocol_version = protocol
                         transformer = getattr(target, name)(

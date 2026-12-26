@@ -6,9 +6,9 @@ from aperturedb.ConnectorRest import ConnectorRest
 from requests.sessions import Session
 
 
-def reply(files, headers, timeout):
+def reply(data, headers, timeout):
     """Reply to discovery, authentication and query requests."""
-    commands = json.loads(files[0][1][1])
+    commands = json.loads(data.array)
     if commands:
         name, = commands[0]
         result = {"status": 0}
@@ -20,14 +20,12 @@ def reply(files, headers, timeout):
         assert timeout is not None
         data = []
     metadata = json.dumps(data).encode()
-    body = (b'--b\r\nContent-Type: application/json\r\n\r\n' + metadata +
-            b'\r\n--b--\r\n')
     return SimpleNamespace(
         status_code=200,
-        headers={"Content-Type": 'multipart/mixed; boundary="b"',
-                 "ApertureDB-Version": "3", "ApertureDB-Outcome": "applied",
+        headers={"Content-Type": "application/json",
+                 "ApertureDB-Version": "4", "ApertureDB-Outcome": "applied",
                  "ApertureDB-Blob-Count": "0", "ApertureDB-Array-Size": str(len(metadata))},
-        iter_content=lambda chunk_size: iter([body]),
+        iter_content=lambda chunk_size: iter([metadata]),
         close=lambda: None)
 
 
@@ -56,12 +54,12 @@ class TestUserConvenience():
         reconstructed.close()
         posts = 0
 
-        def mock_post(self, url, headers, files, verify, stream, allow_redirects, timeout):
+        def mock_post(self, url, headers, data, verify, stream, allow_redirects, timeout):
             nonlocal posts
             assert stream is True
             assert allow_redirects is False
             assert str(expected_port) in url
-            r = reply(files, headers, timeout)
+            r = reply(data, headers, timeout)
             posts += 1
             return r
         monkeypatch.setattr(Session, "post", mock_post)
@@ -91,11 +89,11 @@ class TestUserConvenience():
         reconstructed.close()
         posts = 0
 
-        def mock_post(self, url, headers, files, verify, stream, allow_redirects, timeout):
+        def mock_post(self, url, headers, data, verify, stream, allow_redirects, timeout):
             nonlocal posts
             assert stream is True
             assert allow_redirects is False
-            r = reply(files, headers, timeout)
+            r = reply(data, headers, timeout)
             posts += 1
             return r
 

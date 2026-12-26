@@ -135,7 +135,7 @@ def test_descriptor_removal_reports_a_failed_retirement_check():
     db.query.side_effect = [
         ([{"GetIndexes": {"status": 0, "indexes": []}}], []),
         (QueryResults([{"DeleteDescriptor": {"status": -1, "info": "Class is still referenced"}}],
-                      {"version": 3, "status": 422, "outcome": "rolled_back",
+                      {"version": 4, "status": 422, "outcome": "rolled_back",
                        "code": "invalid_command"}), []),
     ]
     db.last_query_ok.side_effect = [True, False]
@@ -408,7 +408,7 @@ def test_v1_index_cleanup_preserves_descriptor_manager_indexes():
     execute.assert_called_once_with([{"RemoveIndex": user}])
 
 
-@pytest.mark.parametrize("version,command", [(1, "UpdateUser"), (3, "AlterUser")])
+@pytest.mark.parametrize("version,command", [(1, "UpdateUser"), (4, "AlterUser")])
 def test_personal_token_commands(version, command):
     db = client()
     db.protocol_version = version

@@ -2,7 +2,18 @@
 
 from dataclasses import dataclass
 
-from aperturedb.types import Blobs, Commands
+from aperturedb.types import Blobs, Commands, IncompleteBlob
+
+
+class IncompleteBlobError(Exception):
+    """A partial streamed blob. The next blob can still be read."""
+
+    def __init__(self, response: IncompleteBlob):
+        self.response = response
+        self.size = response["size"]
+        self.successful_bytes = response["successful_bytes"]
+        super().__init__(
+            f"Incomplete blob ({self.successful_bytes} of {self.size} bytes)")
 
 
 def is_error_status(status):
@@ -69,16 +80,17 @@ class QueryInput:
 
 
 class QueryError(Exception):
-    """A rejected request or an unexpected command result.
+    """A rejected request, an unexpected command result or a failed output blob.
 
     All indices are zero-based. `command_index` addresses the submitted request.
+    `blob_index` addresses the full response's output blobs when delivery fails.
     `input_index` identifies the generator item and `input_command_index` the
     command within that item. An unattributed request error has no indices.
     `query` and `blobs` hold the original item when known, or the entire
     submitted request otherwise. They are never included in the message.
     """
 
-    def __init__(self, detail, *, command_index=None, item=None,
+    def __init__(self, detail, *, command_index=None, blob_index=None, item=None,
                  input_command_index=None, set_index=None):
         self.status = detail.get("status")
         self.query_status = None
@@ -89,6 +101,7 @@ class QueryError(Exception):
         if not is_error_status(self.status) and not self.info:
             self.info = f"Unexpected command status {self.status}."
         self.command_index = command_index
+        self.blob_index = blob_index
         self.set_index = set_index
         self.input_index = item.index if item else None
         self.input_command_index = input_command_index
@@ -109,7 +122,7 @@ class QueryError(Exception):
         fields = []
         if self.status is not None:
             fields.append(f"status={self.status}")
-        for field in ("query_status", "outcome", "code", "command_index", "input_index", "input_command_index", "set_index"):
+        for field in ("query_status", "outcome", "code", "command_index", "blob_index", "input_index", "input_command_index", "set_index"):
             value = getattr(self, field)
             if value is not None:
                 fields.append(f"{field}={value}")

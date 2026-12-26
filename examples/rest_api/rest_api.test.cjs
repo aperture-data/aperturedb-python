@@ -1,43 +1,63 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { decodeReply, checkReply, postQuery } = require('./rest_api.js');
-const type = 'multipart/mixed; boundary="example"';
-const ok = { version: 3, status: 200, outcome: 'applied' };
+const type = 'application/json';
+const ok = { version: 4, status: 200, outcome: 'applied' };
 const array = ' [{"FindBlob":{"status":0,"name":"é"}}] \n';
 function headers(count = 0) {
-    return new Headers({ 'Content-Type': type, 'ApertureDB-Version': '3',
+    return new Headers({ 'Content-Type': type, 'ApertureDB-Version': '4',
         'ApertureDB-Outcome': 'applied', 'ApertureDB-Array-Size': String(Buffer.byteLength(array)),
         'ApertureDB-Blob-Count': String(count) });
 }
-function body(blobs = [], json = array) {
-    const parts = [Buffer.from('--example\r\nContent-Type: application/json\r\n\r\n' + json)];
-    for (const blob of blobs) {
-        parts.push(Buffer.from(`\r\n--example\r\nContent-Type: application/octet-stream\r\nContent-Length: ${blob.length}\r\n\r\n`), blob);
+function body(blobs = [], json = array, counts = []) {
+    const parts = [Buffer.from(json)];
+    for (const [index, blob] of blobs.entries()) {
+        const binary = Buffer.isBuffer(blob);
+        const data = binary ? blob : Buffer.from(JSON.stringify(blob));
+        const size = Buffer.alloc(8);
+        const tail = Buffer.alloc(8);
+        size.writeBigInt64BE(BigInt(binary ? data.length : -data.length));
+        tail.writeBigUInt64BE(BigInt(counts[index] ?? (binary ? data.length : 0)));
+        parts.push(size, data, tail);
     }
-    parts.push(Buffer.from('\r\n--example--\r\n'));
     return Buffer.concat(parts);
 }
-test('raw binary data, embedded boundaries, and empty blobs', () => {
+test('raw binary data, embedded control bytes, and empty blobs', () => {
     const blobs = [Buffer.from([0, 255, 13, 10]), Buffer.from('\r\n--example\r\ninside blob'), Buffer.alloc(0)];
     const reply = decodeReply(body(blobs), headers(blobs.length), 200);
     assert.equal(reply.json[0].FindBlob.status, 0);
     assert.deepEqual(reply.blobs.map(value => [...value]), blobs.map(value => [...value]));
 });
-test('validates the version, byte sizes, blob count and multipart framing', () => {
-    for (const [name, value] of [['Version', '4'], ['Array-Size', String(array.length)],
+test('keeps failed and partial blob positions and validates successful byte counts', () => {
+    const error = { status: -1, info: 'Échec' };
+    const last = Buffer.from('last');
+    const bytes = body([error, Buffer.from('a\0'), last], array, [0, 1, 4]);
+    const reply = decodeReply(bytes, headers(3), 200);
+    assert.deepEqual(reply.blobs, [error, { status: -1, info: 'Incomplete blob', successful_bytes: 1, size: 2 }, last]);
+    assert.throws(() => decodeReply(body([{}]), headers(1), 200), /Invalid blob error/);
+    assert.throws(() => decodeReply(body([last], array, [5]), headers(1), 200), /Invalid successful byte count/);
+});
+test('validates the version, byte sizes, blob count and record framing', () => {
+    for (const [name, value] of [['Version', '3'], ['Array-Size', String(array.length)],
         ['Blob-Count', '1'], ['Blob-Count', '-1'], ['Outcome', 'unknown'], ['Command-Index', '0']]) {
         const h = headers();
         h.set('ApertureDB-' + name, value);
         assert.throws(() => decodeReply(body(), h, 200));
     }
     assert.throws(() => decodeReply(body().subarray(0, body().length - 8), headers(), 200));
-    const wrongLength = body().toString().replace('application/json', 'application/json\r\nContent-Length: 2');
-    assert.throws(() => decodeReply(Buffer.from(wrongLength), headers(), 200), /Invalid JSON byte count/);
-    const malformed = body([Buffer.from('a')]).toString();
-    for (const replacement of ['Content-Length: 1000', 'Content-Length: 1\r\nContent-Length: 1']) {
-        const bytes = Buffer.from(malformed.replace('Content-Length: 1', replacement));
-        assert.throws(() => decodeReply(bytes, headers(1), 200));
+    const wrongType = headers();
+    wrongType.set('Content-Type', 'text/plain');
+    assert.throws(() => decodeReply(body(), wrongType, 200), /application\/json/);
+    assert.throws(() => decodeReply(Buffer.concat([body(), Buffer.from(' ')]), headers(), 200), /Trailing/);
+    const data = body([Buffer.from('a')]);
+    for (const size of [0n, 2n, 2n ** 60n, -(2n ** 63n)]) {
+        const malformed = Buffer.from(data);
+        malformed.writeBigInt64BE(size, Buffer.byteLength(array));
+        assert.throws(() => decodeReply(malformed, headers(1), 200));
     }
+    const error = { status: -1, info: 'failed' };
+    assert.throws(() => decodeReply(body([error], array, [1]), headers(1), 200), /Invalid blob error/);
+    assert.throws(() => decodeReply(data.subarray(0, -1), headers(1), 200));
 });
 test('retains named rollback results and reports the failed position', () => {
     const query = [{ AddImage: {} }, { FindImage: {} }, { AddImage: {} }];
@@ -72,12 +92,27 @@ test('posts exact UTF-8 bytes and preserves an HTTP failure without replaying', 
     h.set('ApertureDB-Code', 'write_unconfirmed');
     h.set('ApertureDB-Outcome', 'unknown');
     const fetch = t.mock.method(globalThis, 'fetch', async (_, options) => {
+        assert.equal(options.headers['ApertureDB-Version'], '4');
         assert.equal(options.headers['ApertureDB-Array-Size'], String(Buffer.byteLength(JSON.stringify(query))));
         assert.equal(options.headers['ApertureDB-Blob-Count'], '1');
-        assert.equal(options.body.get('query'), JSON.stringify(query));
+        assert.equal(options.headers['Content-Type'], 'application/json');
+        assert.equal(options.headers.Authorization, 'Bearer token');
+        const data = Buffer.from(await options.body.arrayBuffer());
+        assert.deepEqual(data, Buffer.concat([Buffer.from(JSON.stringify(query)), Buffer.from([0, 0, 0, 0, 0, 0, 0, 1, 97])]));
         return new Response(body([], '[]'), { status: 500, headers: h });
     });
     const reply = await postQuery('/api/', query, [Buffer.from('a')], 'token');
     assert.throws(() => checkReply(query, reply), { code: 'write_unconfirmed', outcome: 'unknown', query_status: 500 });
     assert.equal(fetch.mock.callCount(), 1);
+});
+test('uses plain JSON for zero blobs, including the dimension headers', async t => {
+    const query = [{ FindBlob: { blobs: false } }];
+    t.mock.method(globalThis, 'fetch', async (_, options) => {
+        assert.equal(options.headers['Content-Type'], 'application/json');
+        assert.equal(options.headers['ApertureDB-Blob-Count'], '0');
+        assert.equal(options.headers['ApertureDB-Array-Size'], String(options.body.size));
+        assert.equal(await options.body.text(), JSON.stringify(query));
+        return new Response(array, { status: 200, headers: headers() });
+    });
+    assert.deepEqual(await postQuery('/api/', query, []), { header: ok, json: JSON.parse(array), blobs: [] });
 });

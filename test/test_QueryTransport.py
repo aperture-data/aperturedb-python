@@ -8,41 +8,51 @@ import sys
 import time
 import unittest
 import weakref
+
+import requests
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from aperturedb import _protocol_v1
 from aperturedb.Connector import Connector, Session
 from aperturedb.ConnectorRest import ConnectorRest
+from aperturedb.QueryError import IncompleteBlobError
 from aperturedb._query_wire import (
-    BufferedInput, CHUNK_SIZE, ProtocolError, multipart_response,
+    BufferedInput, CHUNK_SIZE, ProtocolError, http_response,
     native_response)
 
 
-OK = {"version": 3, "status": 200, "outcome": "applied"}
-INVALID = {"version": 3, "status": 400,
+OK = {"version": 4, "status": 200, "outcome": "applied"}
+INVALID = {"version": 4, "status": 400,
            "outcome": "rejected", "code": "invalid_request"}
 
 
-def native(metadata, blobs=(), header=OK):
-    array = metadata if isinstance(metadata, bytes) else json.dumps(
+def encode_array(metadata):
+    return metadata if isinstance(metadata, bytes) else json.dumps(
         metadata, ensure_ascii=False).encode()
-    fields = json.dumps(header).encode()
-    result = struct.pack("!III", len(fields), len(array),
-                         len(blobs)) + fields + array
-    for blob in blobs:
-        result += struct.pack('!Q', len(blob)) + blob
+
+
+def response_body(array, blobs, counts):
+    result = array
+    for index, blob in enumerate(blobs):
+        if isinstance(blob, dict):
+            error = json.dumps(blob, ensure_ascii=False).encode()
+            result += struct.pack('!q', -len(error)) + error
+            count = 0
+        else:
+            result += struct.pack('!q', len(blob)) + blob
+            count = len(blob)
+        if counts is not None:
+            count = counts[index]
+        result += struct.pack('!Q', count)
     return result
 
 
-def multipart(metadata, blobs=(), boundary=b'example-boundary'):
-    result = b'--' + boundary + b'\r\nContent-Type: application/json\r\n\r\n'
-    result += json.dumps(metadata).encode()
-    for blob in blobs:
-        result += b'\r\n--' + boundary + b'\r\nContent-Type: application/octet-stream\r\n'
-        result += b'Content-Length: ' + \
-            str(len(blob)).encode() + b'\r\n\r\n' + blob
-    return result + b'\r\n--' + boundary + b'--\r\n'
+def native(metadata, blobs=(), header=OK, *, counts=None):
+    array = encode_array(metadata)
+    fields = json.dumps(header).encode()
+    return (struct.pack("!III", len(fields), len(array), len(blobs))
+            + fields + response_body(array, blobs, counts))
 
 
 class FakeSocket:
@@ -75,18 +85,17 @@ class FakeSocket:
 
 
 class FakeHttpResponse:
-    def __init__(self, body, version='3', status=200, fragment=113,
-                 content_type='multipart/mixed; boundary="example-boundary"', fail_at_eof=False):
-        self.body = body
+    def __init__(self, metadata, blobs=(), *, counts=None, version='4',
+                 status=200, fragment=113, content_type='application/json', fail_at_eof=False):
+        array = encode_array(metadata)
+        self.body = response_body(array, blobs, counts)
         self.status_code = status
         self.headers = {'Content-Type': content_type}
         if version is not None:
             self.headers["ApertureDB-Version"] = version
         self.headers["ApertureDB-Outcome"] = "applied"
-        self.headers["ApertureDB-Array-Size"] = str(len(
-            body.partition(b"\r\n\r\n")[2].partition(b"\r\n--example-boundary")[0]))
-        self.headers["ApertureDB-Blob-Count"] = str(
-            body.count(b"Content-Type: application/octet-stream"))
+        self.headers["ApertureDB-Array-Size"] = str(len(array))
+        self.headers["ApertureDB-Blob-Count"] = str(len(blobs))
         self.fragment = fragment
         self.closed = False
         self.fail_at_eof = fail_at_eof
@@ -128,7 +137,7 @@ class QueryTransportTests(unittest.TestCase):
                        use_keepalive=False)
         db.conn = FakeSocket(data, fragment)
         db.connected = True
-        db._protocol_version = 3
+        db._protocol_version = 4
         db._wire_input = BufferedInput(db.conn.recv)
         self.addCleanup(db.close)
         return db
@@ -157,7 +166,7 @@ class QueryTransportTests(unittest.TestCase):
         self.assertEqual(blobs, output)
         self.assertEqual(response[0]['FindBlob']['status'], 0)
         sent = b''.join(connection.sent)
-        header = b'{"version":3,"token":"adbs_session"}'
+        header = b'{"version":4,"token":"adbs_session"}'
         array = json.dumps([{'FindBlob': {'blobs': True}}]).encode()
         expected = (struct.pack('!III', len(header), len(array), 2) + header + array +
                     struct.pack('!Q', 6) + b'input\x00' + struct.pack('!Q', 0))
@@ -170,6 +179,133 @@ class QueryTransportTests(unittest.TestCase):
         self.assertEqual(db.query([]), ([], []))
         self.assertEqual(db.query([{'GetStatus': {}}])[
                          0][0]['GetStatus']['status'], 0)
+
+    def test_blob_errors_keep_positions_and_allow_the_next_query(self):
+        error = {"status": -1, "info": "Échec 😃"}
+        binary = json.dumps(error).encode()
+        blobs = [binary, error, b'', b'next\xff', error]
+        metadata = [{"FindBlob": {"status": 0, "returned": len(blobs),
+                                  "blobs_start": 0}}]
+        query = [{"FindBlob": {"blobs": True}}]
+        for fragment in (1, CHUNK_SIZE):
+            frames = native(metadata, blobs) * 2 + native([])
+            tcp = self.connector(frames, fragment)
+            http = self.rest([FakeHttpResponse(metadata, blobs, fragment=fragment)
+                              for _ in range(2)] + [FakeHttpResponse([])])
+            for client in (tcp, http):
+                with self.subTest(client=type(client), fragment=fragment):
+                    results, output = client.query(query)
+                    self.assertEqual(results.header, OK)
+                    self.assertEqual(results, metadata)
+                    self.assertEqual(output, blobs)
+                    self.assertTrue(client.last_query_ok())
+                    with client.query_stream(query) as stream:
+                        self.assertEqual(next(stream).read(), binary)
+                        self.assertEqual(next(stream), error)
+                        self.assertEqual(next(stream).read(), b'')
+                        self.assertEqual(
+                            b''.join(next(stream).iter_chunks(2)), b'next\xff')
+                        self.assertEqual(next(stream), error)
+                        self.assertEqual(list(stream), [])
+                        self.assertTrue(stream.complete)
+                    self.assertEqual(client.query([]), ([], []))
+
+    def test_blob_error_limits_count_wire_bytes(self):
+        error = {"status": -1, "info": "x"}
+        error["info"] += "x" * (4096 - len(json.dumps(error)))
+        data = native([], [error, b''])
+        self.assertEqual(self.connector(data).query([]), ([], [error, b'']))
+        for limit in (len(data) - 1, len(data) - 8):
+            release = []
+            response = native_response(
+                BufferedInput(io.BytesIO(data).read), limit, release.append)
+            with self.assertRaisesRegex(ProtocolError, 'size limit'):
+                next(response)
+            self.assertEqual(release, [False])
+        error["info"] += "x"
+        for db in (self.connector(native([], [error])),
+                   self.rest([FakeHttpResponse([], [error])])):
+            with self.assertRaisesRegex(ProtocolError, 'blob error size'):
+                db.query([])
+
+    def test_partial_blob_reports_the_count_and_preserves_later_slots(self):
+        blobs = [b'ab\0\0\0', b'next', b'', b'\0\0']
+        counts = [2, 4, 0, 0]
+        first = {"status": -1, "info": "Incomplete blob",
+                 "size": 5, "successful_bytes": 2}
+        last = dict(first, size=2, successful_bytes=0)
+        wire = native([], blobs, counts=counts)
+        for fragment in (1, CHUNK_SIZE):
+            tcp = self.connector(wire * 2 + native([]), fragment)
+            http = self.rest([FakeHttpResponse([], blobs, counts=counts, fragment=fragment)
+                              for _ in range(2)] + [FakeHttpResponse([])])
+            for client in (tcp, http):
+                with self.subTest(client=type(client), fragment=fragment):
+                    results, output = client.query([])
+                    self.assertEqual(results, [])
+                    self.assertEqual(output, [first, b'next', b'', last])
+                    with client.query_stream([]) as stream:
+                        partial = next(stream)
+                        self.assertEqual(partial.size, 5)
+                        self.assertIsNone(partial.successful_bytes)
+                        chunks = partial.iter_chunks(2)
+                        self.assertEqual(next(chunks), b'ab')
+                        with self.assertRaises(IncompleteBlobError) as failure:
+                            list(chunks)
+                        self.assertEqual(partial.successful_bytes, 2)
+                        self.assertEqual(partial.error, first)
+                        self.assertEqual(failure.exception.response, first)
+                        full = next(stream)
+                        self.assertEqual(full.read(), b'next')
+                        self.assertEqual(full.successful_bytes, 4)
+                        self.assertIsNone(full.error)
+                        self.assertEqual(next(stream).successful_bytes, 0)
+                        with self.assertRaises(IncompleteBlobError) as failure:
+                            next(stream).read()
+                        self.assertEqual(failure.exception.response, last)
+                        self.assertEqual(list(stream), [])
+                        self.assertTrue(stream.complete)
+                    self.assertEqual(client.query([]), ([], []))
+
+    def test_invalid_successful_byte_counts_retire_the_connection(self):
+        error = {"status": -1, "info": "missing"}
+        for blob in (b'', b'abc', error):
+            count = 1 if isinstance(blob, dict) else len(blob) + 1
+            invalid = native([], [blob], counts=[count])
+            for frame in (invalid, invalid[:-1], invalid[:-8]):
+                db = self.connector(frame)
+                with self.assertRaises(ProtocolError):
+                    db.query([])
+                self.assertFalse(db.connected)
+            for cut in (0, 1, 8):
+                answer = FakeHttpResponse([], [blob], counts=[count])
+                if cut:
+                    answer.body = answer.body[:-cut]
+                db = self.rest([answer])
+                with self.assertRaises(ProtocolError):
+                    db.query([])
+                self.assertFalse(db.connected)
+
+    def test_malformed_or_incomplete_blob_errors_abort_the_response(self):
+        prefix = native([], [b''])[:-16]
+        for raw in (b'\xff\xff', b'[]', b'{}', b'{"status":-1,"info":null}',
+                    b'{"status":-1,"info":""}', b'{"status":0,"info":"x"}',
+                    b'{"status":-1.0,"info":"x"}', b'{"status":-1,"info":"x","foo":1}',
+                    b'{"status":-1,"info":"x","info":"y"}'):
+            http = FakeHttpResponse([], [{}])
+            record = struct.pack("!q", -len(raw)) + raw + bytes(8)
+            http.body = b'[]' + record
+            for db in (self.connector(prefix + record), self.rest([http])):
+                with self.subTest(raw=raw, client=type(db)), self.assertRaises(ProtocolError):
+                    db.query([])
+                self.assertFalse(db.connected)
+        error = {"status": -1, "info": "missing"}
+        truncated = FakeHttpResponse([], [error])
+        truncated.body = truncated.body[:-1]
+        for db in (self.connector(native([], [error])[:-1]), self.rest([truncated])):
+            with self.assertRaises(ProtocolError):
+                db.query([])
+            self.assertFalse(db.connected)
 
     def test_json_at_every_buffer_split(self):
         metadata = {'text': ['é😃', '\\', '\\"}]', '"[{}]', '\n', {'a': []}]}
@@ -193,7 +329,7 @@ class QueryTransportTests(unittest.TestCase):
         self.assertEqual(db.query([]), (metadata, blobs))
         self.assertEqual(db.query([]), ([], []))
         http = self.rest([FakeHttpResponse(
-            multipart(metadata, blobs), fragment=CHUNK_SIZE)])
+            metadata, blobs, fragment=CHUNK_SIZE)])
         self.assertEqual(http.query([]), (metadata, blobs))
 
     def test_streamed_numbers_and_whitespace_before_binary_data(self):
@@ -204,8 +340,7 @@ class QueryTransportTests(unittest.TestCase):
         blobs = [b'\x00\xff\r\n--example-boundary']
         for fragment in (1, 7, CHUNK_SIZE):
             tcp = self.connector(native(raw, blobs), fragment)
-            body = multipart([], blobs).replace(b'[]', raw, 1)
-            http = self.rest([FakeHttpResponse(body, fragment=fragment)])
+            http = self.rest([FakeHttpResponse(raw, blobs, fragment=fragment)])
             for client in (tcp, http):
                 with self.subTest(client=type(client), fragment=fragment):
                     values, received = client.query([])
@@ -254,10 +389,9 @@ class QueryTransportTests(unittest.TestCase):
                 self.assertNotIn(b'AddEntity', b''.join(fresh.sent))
 
             with self.subTest(payload=raw, transport='http'):
-                failed = FakeHttpResponse(
-                    multipart([], [b'unread']).replace(b'[]', raw, 1), fragment=1)
+                failed = FakeHttpResponse(raw, [b'unread'], fragment=1)
                 db = self.rest([failed,
-                                FakeHttpResponse(multipart([])), FakeHttpResponse(multipart([]))])
+                                FakeHttpResponse([]), FakeHttpResponse([])])
                 with self.assertRaisesRegex(ProtocolError, 'Invalid response JSON'):
                     with db.query_stream(write):
                         self.fail(
@@ -286,41 +420,32 @@ class QueryTransportTests(unittest.TestCase):
                     with self.assertRaisesRegex(ProtocolError, message):
                         source.array(len(payload), limit)
 
-    def test_multipart_header_limits_across_receives(self):
-        for fragment in (1, 5, CHUNK_SIZE):
-            data = b'key: value\r\n\r\nmore'
-            for limit in (9, 10):
-                with self.subTest(fragment=fragment, limit=limit):
-                    source = BufferedInput(
-                        FakeSocket(b'!' + data, fragment).recv)
-                    self.assertEqual(source.exact(1), b'!')
-                    if limit == 9:
-                        with self.assertRaisesRegex(ProtocolError, 'size limit'):
-                            source.until(b'\r\n\r\n', limit)
-                    else:
-                        self.assertEqual(source.until(
-                            b'\r\n\r\n', limit), b'key: value')
-                        self.assertEqual(source.exact(4), b'more')
-                        self.assertEqual(source.consumed, len(data) + 1)
-
-    def test_multipart_json_limit_includes_headers(self):
-        body = multipart({'text': 'x' * CHUNK_SIZE})
-        source = BufferedInput(io.BytesIO(body).read)
-        with self.assertRaisesRegex(ProtocolError, 'size limit'):
-            multipart_response(source, 'multipart/mixed; boundary=example-boundary',
-                               body.index(b'}'), bool, OK, len(body), 0)
+    def test_http_message_limits_include_all_record_bytes(self):
+        for blobs in ([], [b''], [b'abc', b''], [{"status": -1, "info": "failed"}]):
+            with self.subTest(blobs=blobs):
+                answer = FakeHttpResponse([], blobs)
+                with self.assertRaisesRegex(ProtocolError, 'size limit'):
+                    with http_response(answer, len(answer.body) - 1, bool) as response:
+                        for blob in response:
+                            if not isinstance(blob, dict):
+                                blob.read()
+        db = self.rest([])
+        with patch.object(db, '_message_limit', return_value=9):
+            with self.assertRaisesRegex(ValueError, 'size limit'):
+                db.query([], [b''])
+        self.assertFalse(db.http_session.posts)
 
     @unittest.skipUnless(sys.implementation.name == 'cpython', 'Requires reference counting')
     def test_completed_responses_do_not_wait_for_cyclic_gc(self):
         for blobs in ([], [b''], [b'data'], [b'data', b'']):
             for http in (False, True):
                 with self.subTest(blobs=blobs, http=http):
-                    body = (multipart if http else native)([], blobs)
-                    source = BufferedInput(io.BytesIO(body).read)
                     if http:
-                        response = multipart_response(
-                            source, 'multipart/mixed; boundary=example-boundary', len(body), bool, OK, 2, len(blobs))
+                        reply = FakeHttpResponse([], blobs)
+                        response = http_response(reply, len(reply.body), bool)
                     else:
+                        body = native([], blobs)
+                        source = BufferedInput(io.BytesIO(body).read)
                         response = native_response(source, len(body), bool)
                     self.assertEqual([b.read() for b in response.blobs], blobs)
                     self.assertTrue(response.complete)
@@ -388,7 +513,7 @@ class QueryTransportTests(unittest.TestCase):
                 self.assertTrue(connection.closed)
 
     def test_session_rejection_with_blobs_cannot_replay_write(self):
-        rejection = {"version": 3, "status": 401,
+        rejection = {"version": 4, "status": 401,
                      "outcome": "rejected", "code": "unauthenticated"}
         db = self.connector(native([], [b''], rejection))
         db.should_authenticate = True
@@ -401,7 +526,7 @@ class QueryTransportTests(unittest.TestCase):
         self.assertTrue(connection.closed)
 
     def test_streamed_session_rejection_with_empty_blob_cannot_replay(self):
-        rejection = {"version": 3, "status": 401,
+        rejection = {"version": 4, "status": 401,
                      "outcome": "rejected", "code": "unauthenticated"}
         db = self.connector(native([], [b''], rejection))
         db.should_authenticate = True
@@ -416,7 +541,7 @@ class QueryTransportTests(unittest.TestCase):
         self.assertTrue(connection.closed)
 
     def test_error_headers_require_paired_blob_diagnostics(self):
-        mismatch = {"version": 3, "status": 400, "outcome": "rejected",
+        mismatch = {"version": 4, "status": 400, "outcome": "rejected",
                     "code": "blob_count_mismatch"}
         for header in (mismatch, dict(mismatch, received_blobs=0),
                        dict(mismatch, expected_blobs=1),
@@ -431,39 +556,45 @@ class QueryTransportTests(unittest.TestCase):
 
     def test_http_validates_wire_counts_before_returning_results(self):
         for key, value in (("Blob-Count", "1"), ("Array-Size", "3"),
-                           ("Array-Size", "4294967296"), ("Version", "3, 3"),
-                           ("version", "3"), ("Command-Index", "0")):
-            response = FakeHttpResponse(multipart([]))
+                           ("Array-Size", "4294967296"), ("Version", "4, 4"),
+                           ("version", "4"), ("Command-Index", "0")):
+            response = FakeHttpResponse([])
             response.headers["ApertureDB-" + key] = value
             db = self.rest([response])
             with self.subTest(key=key, value=value), self.assertRaises(ProtocolError):
                 db.query([])
             self.assertTrue(response.closed)
 
-    def test_http_json_part_length_agrees_with_array_bytes(self):
-        body = multipart([]).replace(b'application/json',
-                                     b'application/json\r\nContent-Length: 2')
-        response = FakeHttpResponse(body)
-        response.headers["aperturedb-version"] = response.headers.pop(
-            "ApertureDB-Version")
-        self.assertEqual(self.rest([response]).query([]), ([], []))
-        for length in (b'1', b'3', b'-2'):
-            invalid = FakeHttpResponse(body.replace(
-                b'Length: 2', b'Length: ' + length))
-            with self.subTest(length=length), self.assertRaises(ProtocolError):
-                self.rest([invalid]).query([])
-            self.assertTrue(invalid.closed)
+    def test_http_optional_content_length_must_agree_with_body(self):
+        for blobs in ([], [b'', b'abc']):
+            response = FakeHttpResponse([], blobs)
+            response.headers["aperturedb-version"] = response.headers.pop(
+                "ApertureDB-Version")
+            size = len(response.body)
+            response.headers['Content-Length'] = str(size)
+            self.assertEqual(self.rest([response]).query([]), ([], blobs))
+            for length in (str(size - 1), str(size + 1), '-2', '2, 2', ''):
+                invalid = FakeHttpResponse([], blobs)
+                invalid.headers['Content-Length'] = length
+                with self.subTest(length=length), self.assertRaises(ProtocolError):
+                    self.rest([invalid]).query([])
+                self.assertTrue(invalid.closed)
+        invalid = FakeHttpResponse([])
+        invalid.headers.update(
+            {'Content-Length': '2', 'Transfer-Encoding': 'chunked'})
+        with self.assertRaises(ProtocolError):
+            self.rest([invalid]).query([])
 
     def test_native_rejects_count_bomb_and_excessive_lengths(self):
         for data in (struct.pack("!III", 13, 2, 1 << 24),
-                     native([], [b""])[:-8] + struct.pack("!Q", 1 << 63),
+                     native([], [b""])[:-16] + struct.pack("!Q", 1 << 63),
                      struct.pack("!III", 4097, 2, 0),
                      struct.pack("!III", 20, (1 << 32) - 1, 0)):
             db = self.connector(data)
             with self.assertRaises(ProtocolError):
                 db.query([])
 
-    def test_native_discovery_reopens_after_plaintext_v3_rejection(self):
+    def test_native_discovery_reopens_after_plaintext_v4_rejection(self):
         probe = FakeSocket(native([], header=INVALID), fragment=1)
         server = FakeSocket(native([]))
         db = Connector(port=55556, authenticate=False, use_ssl=False,
@@ -511,8 +642,33 @@ class QueryTransportTests(unittest.TestCase):
                 db.connect()
             request, = db.http_session.posts
             self.assertNotIn("Authorization", request[1]["headers"])
-            self.assertEqual(request[1]["files"][0][1][1], b"[]")
+            self.assertEqual(request[1]["data"].array, b"[]")
             self.assertTrue(response.closed)
+
+    def test_http_v1_probe_and_upload(self):
+        rejected = FakeHttpResponse(b"", status=400)
+        rejected.headers = {}
+
+        def legacy(body):
+            response = FakeHttpResponse(body)
+            response.headers = {"Content-Type": "application/json"}
+            return response
+
+        db = self.rest([rejected, legacy(b'{"json":[],"blobs":[]}'),
+                        legacy(b'{"json":[{"AddBlob":{"status":0}},{"FindBlob":{"status":0,"returned":2,"blobs_start":0}}],"blobs":["","YQ=="]}')])
+        db.shared_data.session = Session("private")
+        db.connect()
+        self.assertEqual(db.protocol_version, 1)
+        result, blobs = db.query([{"AddBlob": {}}, {"FindBlob": {}}], [b"a"])
+        self.assertEqual(blobs, [b"", b"a"])
+        first, second, query = db.http_session.posts
+        self.assertEqual(first[1]["data"].array, b"[]")
+        self.assertEqual(second[1]["files"][0][1][1], b"[]")
+        for probe in (first, second):
+            self.assertNotIn("Authorization", probe[1]["headers"])
+        self.assertEqual(query[1]["headers"], {
+                         "Authorization": "Bearer private"})
+        self.assertEqual(query[1]["files"][1][1][1], b"a")
 
     def test_v1_only_explicit_unauthenticated_rejection_can_retry(self):
         for code, rejected in [("unauthenticated", True), ("forbidden", False), (None, False)]:
@@ -542,7 +698,7 @@ class QueryTransportTests(unittest.TestCase):
 
     def test_native_framing_rejection_retires_the_socket(self):
         for code in ("invalid_request", "unsupported_version"):
-            header = {"version": 3, "status": 400,
+            header = {"version": 4, "status": 400,
                       "outcome": "rejected", "code": code}
             db = self.connector(native([], header=header))
             connection = db.conn
@@ -553,7 +709,7 @@ class QueryTransportTests(unittest.TestCase):
             self.assertEqual(len(connection.sent), 1)
 
     def test_unsupported_version_is_never_retried(self):
-        db = self.connector(native([], header={**OK, "version": 4}))
+        db = self.connector(native([], header={**OK, "version": 3}))
         connection = db.conn
         with self.assertRaises(ProtocolError):
             db.query([{"AddEntity": {"class": "X"}}])
@@ -563,9 +719,9 @@ class QueryTransportTests(unittest.TestCase):
     def test_rollback_preserves_results_across_transports(self):
         array = [{"AddEntity": {"status": 0}}, {"FindEntity": {
             "status": 3, "info": "Expected 1 match but found 0."}}, {"AddImage": None}]
-        fields = dict(version=3, status=409,
+        fields = dict(version=4, status=409,
                       outcome="rolled_back", code="unexpected_count")
-        http = FakeHttpResponse(multipart(array), status=409)
+        http = FakeHttpResponse(array, status=409)
         http.headers.update(
             {"ApertureDB-Outcome": "rolled_back", "ApertureDB-Code": "unexpected_count"})
         for db in (self.connector(native(array, header=fields)), self.rest([http])):
@@ -594,47 +750,57 @@ class QueryTransportTests(unittest.TestCase):
         db.http_session.close()
         db.http_session = FakeHttpSession(responses)
         db.connected = True
-        db._protocol_version = 3
+        db._protocol_version = 4
         self.addCleanup(db.close)
         return db
 
-    def test_http_headers_and_raw_multipart(self):
+    def test_http_request_matches_native_body_with_known_content_length(self):
         blobs = [b'raw\0\xff', b'', b'\r\n--example-boundary\r\ninside blob']
-        answer = FakeHttpResponse(multipart([], blobs), fragment=1)
-        db = self.rest([answer])
-        session = db.http_session
-        self.assertEqual(db.query([]), ([], blobs))
-        self.assertEqual(len(session.posts), 1)
-        self.assertEqual(session.posts[0][1]['files'][0][1][1], b'[]')
-        self.assertEqual(session.posts[0][1]
-                         ['headers']['ApertureDB-Version'], '3')
-        self.assertFalse(session.posts[0][1]['allow_redirects'])
-        self.assertEqual(session.posts[0][1]['files'][0][0], 'query')
-        self.assertTrue(answer.closed)
+        query = ' \t[{"AddBlob":{"class":"résumé"}}]\n'
+        for uploads in ([], blobs):
+            answer = FakeHttpResponse([], blobs, fragment=1)
+            db = self.rest([answer])
+            db.shared_data.session = SimpleNamespace(
+                session_token='adbs_session')
+            self.assertEqual(db.query(query, uploads), ([], blobs))
+            self.assertTrue(answer.closed)
+            self.assertEqual(len(db.http_session.posts), 1)
+            url, options = db.http_session.posts[0]
+            self.assertFalse(options['allow_redirects'])
+            # Verify the headers requests will actually transmit, including
+            # the framing it chooses for an iterable request body.
+            request = requests.Request("POST", url, data=options['data'],
+                                       headers=options['headers']).prepare()
+            expected = query.encode() + b''.join(
+                struct.pack('!Q', len(blob)) + blob for blob in uploads)
+            self.assertEqual(b''.join(request.body), expected)
+            self.assertEqual(
+                request.headers['Content-Type'], 'application/json')
+            self.assertEqual(request.headers['ApertureDB-Version'], '4')
+            self.assertEqual(
+                request.headers['ApertureDB-Array-Size'], str(len(query.encode())))
+            self.assertEqual(
+                request.headers['ApertureDB-Blob-Count'], str(len(uploads)))
+            self.assertEqual(
+                request.headers['Authorization'], 'Bearer adbs_session')
+            self.assertEqual(
+                request.headers['Content-Length'], str(len(expected)))
+            self.assertNotIn('Transfer-Encoding', request.headers)
 
-    def test_http_blob_upload_uses_the_blobs_filename(self):
-        db = self.rest([FakeHttpResponse(multipart([]))])
-        session = db.http_session
-        db.query([], [b'input'])
-        file = session.posts[-1][1]['files'][1]
-        self.assertEqual(file[0], 'blobs')
-        self.assertEqual(file[1][0], 'blobs')
-        self.assertEqual(file[1][1], b'input')
-
-    def test_http_gateway_without_version_3_is_rejected(self):
+    def test_http_gateway_without_version_4_is_rejected(self):
         envelope = json.dumps({'json': [], 'blobs': []}).encode()
-        for version in (None, '2', '4'):
+        for version in (None, '3', '5'):
             with self.subTest(version=version):
                 probe = FakeHttpResponse(
                     envelope, version=version, content_type='application/json')
                 db = self.rest([probe])
-                with self.assertRaisesRegex(ProtocolError, "protocol version 3"):
+                with self.assertRaisesRegex(ProtocolError, "protocol version 4"):
                     db.query([])
                 self.assertTrue(probe.closed)
                 self.assertFalse(db.connected)
 
     def test_http_lazy_stream_and_abandonment(self):
-        answer = FakeHttpResponse(multipart([], [b'x' * (200 * 1024)]))
+        answer = FakeHttpResponse([], [b'x' * (200 * 1024)])
         db = self.rest([answer])
         with db.query_stream([]) as response:
             self.assertLess(answer.received, 200 * 1024)
@@ -645,35 +811,35 @@ class QueryTransportTests(unittest.TestCase):
     def test_http_json_and_current_blob_do_not_read_ahead(self):
         class DelayedResponse(FakeHttpResponse):
             allow_blob = False
-            allow_footer = False
+            allow_next = False
 
             def iter_content(self, chunk_size):
-                yield (b'--example-boundary\r\nContent-Type: application/json\r\n\r\n[]')
+                yield b'[]'
                 if not self.allow_blob:
                     raise AssertionError(
                         'Read a blob header before JSON was consumed')
-                yield (b'\r\n--example-boundary\r\nContent-Type: application/octet-stream\r\n'
-                       b'Content-Length: 3\r\n\r\nabc')
-                if not self.allow_footer:
+                yield struct.pack('!q3sQ', 3, b'abc', 3)
+                if not self.allow_next:
                     raise AssertionError(
-                        'Read the next boundary before advancing the iterator')
-                yield b'\r\n--example-boundary--\r\n'
+                        'Read the next record before advancing')
+                yield struct.pack('!qQ', 0, 0)
 
-        delayed = DelayedResponse(multipart([], [b"abc"]))
+        delayed = DelayedResponse([], [b"abc", b''])
         db = self.rest([delayed])
         with db.query_stream([]) as response:
             self.assertEqual(response.json, [])
             delayed.allow_blob = True
             self.assertEqual(next(response.blobs).read(), b'abc')
             self.assertFalse(response.complete)
-            delayed.allow_footer = True
-            self.assertEqual(list(response.blobs), [])
+            delayed.allow_next = True
+            self.assertEqual(next(response.blobs).read(), b'')
             self.assertTrue(response.complete)
 
     def test_http_truncation_and_transfer_failure_never_replay(self):
-        for answer in (FakeHttpResponse(multipart([], [b'blob'])[:-9]),
-                       FakeHttpResponse(
-                           multipart([], [b'blob']), fail_at_eof=True),
+        truncated = FakeHttpResponse([], [b'blob'])
+        truncated.body = truncated.body[:-9]
+        for answer in (truncated, FakeHttpResponse([], [b'blob'], fail_at_eof=True),
+                       FakeHttpResponse([], fail_at_eof=True),
                        FakeHttpResponse(b'redirect', status=307),
                        FakeHttpResponse(b'error', status=500)):
             with self.subTest(answer=answer):
@@ -690,26 +856,35 @@ class QueryTransportTests(unittest.TestCase):
                 self.closed = True
                 raise OSError('Unable to close HTTP response')
 
-        db = self.rest([FailingClose(multipart([], [b'blob'])),
-                        FakeHttpResponse(multipart([])),
-                        FakeHttpResponse(multipart([]))])
+        db = self.rest([FailingClose([], [b'blob']),
+                        FakeHttpResponse([]),
+                        FakeHttpResponse([])])
         with self.assertRaises(ConnectionError):
             db.query([])
         self.assertEqual(len(db.http_session.posts), 1)
         self.assertEqual(db.query([]), ([], []))
         self.assertEqual(len(db.http_session.posts), 3)
 
-    def test_http_rejects_invalid_binary_part_size_and_missing_closure(self):
-        valid = multipart([], [b'abc'])
-        for body in (valid.replace(b'Content-Length: 3', b'Content-Length: -1'),
-                     valid.replace(b'Content-Length: 3\r\n', b''),
-                     multipart([])[:-8]):
-            with self.subTest(body=body):
-                source = BufferedInput(io.BytesIO(body).read)
-                with self.assertRaises(ProtocolError):
-                    with multipart_response(source, 'multipart/mixed; boundary=example-boundary',
-                                            1024 * 1024, lambda _: None, OK, 2, 1) as response:
-                        list(blob.read() for blob in response.blobs)
+    def test_http_rejects_trailing_bytes_even_across_read_boundaries(self):
+        for blobs in ([], [b'abc'], [b''], [{"status": -1, "info": "failed"}]):
+            for fragment in (1, CHUNK_SIZE):
+                for extra in (b' ', bytes(16)):
+                    reply = FakeHttpResponse([], blobs, fragment=fragment)
+                    reply.body += extra
+                    with self.subTest(blobs=blobs, fragment=fragment), self.assertRaisesRegex(
+                            ProtocolError, 'Trailing bytes'):
+                        self.rest([reply]).query([])
+                    self.assertTrue(reply.closed)
+
+    def test_http_rejects_missing_dimensions_and_wrong_media_type(self):
+        for key in ('ApertureDB-Array-Size', 'ApertureDB-Blob-Count', 'Content-Type'):
+            answer = FakeHttpResponse([])
+            del answer.headers[key]
+            with self.subTest(key=key), self.assertRaises(ProtocolError):
+                self.rest([answer]).query([])
+        answer = FakeHttpResponse([], [b'abc'], content_type='text/plain')
+        with self.assertRaises(ProtocolError):
+            self.rest([answer]).query([])
 
 
 if __name__ == '__main__':

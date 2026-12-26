@@ -54,7 +54,7 @@ The following files are under *rest_api*
 | File | Description | instructions |
 | -----| ------------| -----|
 | rest_api.py | HTTPS queries with ConnectorRest and streamed image downloads | ``python rest_api.py``|
-| rest_api.js | HTTP queries using fetch and multipart responses | Is included in index.html |
+| rest_api.js | HTTP queries using fetch and raw binary records | Is included in index.html |
 | index.html | A web page that renders from responses from aperturedb | Serve with the API on the same origin, then enter the endpoint and credentials |
 
 ## Example 5: Adding Data to aperturedb with User defined models

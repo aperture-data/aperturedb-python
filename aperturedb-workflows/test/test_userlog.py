@@ -11,7 +11,7 @@ from aperturedb_workflows import userlog
 
 
 @pytest.mark.parametrize("response, index, code", [
-    (QueryResults([], {"version": 3, "status": 500, "outcome": "unknown",
+    (QueryResults([], {"version": 4, "status": 500, "outcome": "unknown",
                        "code": "write_unconfirmed"}), None, "write_unconfirmed"),
     ([{"UserLogMessage": {"status": 4,
                           "info": "Result too large."}}], 0, None),
@@ -29,7 +29,7 @@ def test_query_failure_is_not_lost(response, index, code):
 
 
 def test_native_server_has_no_user_log():
-    db = Mock(protocol_version=3)
+    db = Mock(protocol_version=4)
     with patch.object(userlog, "create_connector", return_value=db):
         userlog.main(SimpleNamespace(level="INFO", text=["log", "entry"]))
     db.query.assert_not_called()

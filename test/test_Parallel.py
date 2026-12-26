@@ -108,7 +108,7 @@ class TestParallel():
         db.query.return_value = (QueryResults(
             [{"FindEntity": {"status": 0}},
              {"FindEntity": {"status": 3, "info": "Expected 1 match but found 2."}}],
-            {"version": 3, "status": 409, "code": "unexpected_count", "outcome": "rolled_back"}), [])
+            {"version": 4, "status": 409, "code": "unexpected_count", "outcome": "rolled_back"}), [])
         querier.query(generator, batchsize=2, numthreads=1)
         assert querier.get_succeeded_commands() == 0
         assert querier.get_succeeded_queries() == 0

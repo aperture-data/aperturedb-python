@@ -64,7 +64,7 @@ class ProtocolCompatibilityTests(unittest.TestCase):
                 response, blobs = client.query([{'GetStatus': {}}])
                 self.assert_success(response)
                 self.assertFalse(blobs)
-                self.assertEqual(client.response_header["version"], 3)
+                self.assertEqual(client.response_header["version"], 4)
         finally:
             client.close()
 
@@ -74,7 +74,7 @@ class ProtocolCompatibilityTests(unittest.TestCase):
         result, blobs = client.query([upload])
         self.assertEqual((result, blobs), ([], []))
         self.assertEqual(result.header, {
-            "version": 3, "status": 400, "outcome": "rejected",
+            "version": 4, "status": 400, "outcome": "rejected",
             "code": "blob_count_mismatch", "expected_blobs": 1, "received_blobs": 0})
         self.assertFalse(client.last_query_ok())
 
@@ -85,7 +85,7 @@ class ProtocolCompatibilityTests(unittest.TestCase):
         query = " \n" + json.dumps(commands) + "\t "
         with client.query_stream(query, [payload]) as stream:
             self.assertEqual(stream.header, {
-                "version": 3, "status": 409, "outcome": "rolled_back", "code": "unexpected_count"})
+                "version": 4, "status": 409, "outcome": "rolled_back", "code": "unexpected_count"})
             self.assertEqual(stream.json[0]["AddBlob"]["status"], 0)
             self.assertEqual(stream.json[1]["FindBlob"]["blobs_start"], 0)
             self.assertEqual(stream.json[2]["FindEntity"]["status"], 3)
@@ -99,7 +99,7 @@ class ProtocolCompatibilityTests(unittest.TestCase):
 
     def assert_success(self, response):
         self.assertEqual(response.header, {
-                         "version": 3, "status": 200, "outcome": "applied"})
+                         "version": 4, "status": 200, "outcome": "applied"})
 
         self.assertIsInstance(response, list, response)
         for command in response:

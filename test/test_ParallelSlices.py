@@ -99,7 +99,7 @@ def test_retry_preserves_reversed_source_positions_across_batches(transform):
         selected = CommonProperties(selected)
     from aperturedb.types import QueryResults
     error = QueryResults([{"AddEntity": None}, {"AddEntity": {"status": -1, "info": "Invalid item"}},
-                          {"AddEntity": None}], {"version": 3, "status": 422, "outcome": "rejected",
+                          {"AddEntity": None}], {"version": 4, "status": 422, "outcome": "rejected",
                                                  "code": "invalid_command"})
     db = client(error, results(0, 0), results(0))
     loader = ParallelQuery(db)

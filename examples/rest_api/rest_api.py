@@ -14,7 +14,7 @@ import uuid
 from aperturedb.CommonLibrary import create_connector, execute_query
 from aperturedb.ConnectorRest import ConnectorRest
 from aperturedb.ServerCompatibility import is_legacy
-from aperturedb.QueryError import QueryError, QueryInput, command_result
+from aperturedb.QueryError import IncompleteBlobError, QueryError, QueryInput, command_result
 
 
 def create_http_connector(params):
@@ -72,16 +72,24 @@ def download_image(client, identifier, class_name, output_dir):
                 raise QueryError(result, command_index=0, item=request,
                                  input_command_index=0).with_header(response.header)
             print(json.dumps(response.json, indent=2))
-            # Exhaust the iterator to validate MIME and HTTP completion before
+            # Exhaust the iterator to validate blob and HTTP completion before
             # publishing the downloaded files under their final names.
             for index, blob in enumerate(response.blobs):
+                if isinstance(blob, dict):
+                    print(f"Image {index} failed: {blob['info']}")
+                    continue
                 path = output_dir / f"image-{index}.png"
-                with tempfile.NamedTemporaryFile(dir=output_dir, suffix=".part",
-                                                 delete=False) as destination:
-                    temporary = Path(destination.name)
-                    pending.append((temporary, path))
-                    for chunk in blob.iter_chunks():
-                        destination.write(chunk)
+                try:
+                    with tempfile.NamedTemporaryFile(dir=output_dir, suffix=".part",
+                                                     delete=False) as destination:
+                        temporary = Path(destination.name)
+                        pending.append((temporary, path))
+                        for chunk in blob.iter_chunks():
+                            destination.write(chunk)
+                except IncompleteBlobError as error:
+                    temporary.unlink()
+                    pending.pop()
+                    print(f"Image {index} failed: {error}")
         for temporary, path in pending:
             temporary.replace(path)
         return [path for _, path in pending]

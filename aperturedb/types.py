@@ -1,6 +1,6 @@
 """Public command, result and blob types."""
 
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Literal, TypedDict
 
 Command = Dict[str, Any]
 Blob = bytes
@@ -11,6 +11,23 @@ CommandResponses = List[Dict]
 Image = bytes
 Video = bytes
 Descriptor = bytes
+
+
+class BlobError(TypedDict):
+    """An output blob that the server could not deliver."""
+
+    status: Literal[-1]
+    info: str
+
+
+class IncompleteBlob(BlobError):
+    """A blob whose transfer started before the server encountered an error."""
+
+    successful_bytes: int
+    size: int
+
+
+OutputBlobs = List[Blob | BlobError | IncompleteBlob]
 
 
 class QueryResults(list):

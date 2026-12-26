@@ -9,11 +9,11 @@ from typing import List, Tuple
 import unittest
 from unittest.mock import patch
 
-from aperturedb.QueryError import QueryError
+from aperturedb.QueryError import IncompleteBlobError, QueryError
 from aperturedb.Subscriptable import Subscriptable
 from aperturedb.types import QueryResults
 
-OK = {"version": 3, "status": 200, "outcome": "applied"}
+OK = {"version": 4, "status": 200, "outcome": "applied"}
 
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 
@@ -109,7 +109,7 @@ class ExampleCompatibilityTests(unittest.TestCase):
                 def blobs():
                     yield SimpleNamespace(iter_chunks=lambda: iter([b'raw', b'image']))
                     if self.fail:
-                        raise ConnectionError('Missing closing MIME boundary')
+                        raise ConnectionError('Incomplete HTTP transfer')
                 yield SimpleNamespace(header=OK, json=[{'FindImage': {'status': 0}}], blobs=blobs())
 
         with tempfile.TemporaryDirectory() as root, patch('builtins.print'):
@@ -131,6 +131,29 @@ class ExampleCompatibilityTests(unittest.TestCase):
                 namespace['download_image'](
                     failing, 'id', 'RestExampleImage', root / 'failed')
             self.assertEqual(list((root / 'failed').iterdir()), [])
+
+    def test_http_example_discards_partial_files_and_keeps_later_images(self):
+        namespace = runpy.run_path(str(EXAMPLES / 'rest_api/rest_api.py'))
+
+        def partial():
+            yield b'prefix'
+            raise IncompleteBlobError({"status": -1, "info": "Incomplete blob",
+                                       "size": 20, "successful_bytes": 6})
+
+        @contextmanager
+        def stream(commands):
+            blobs = [{"status": -1, "info": "missing"},
+                     SimpleNamespace(iter_chunks=partial),
+                     SimpleNamespace(iter_chunks=lambda: iter([b'complete']))]
+            yield SimpleNamespace(header=OK, json=[{'FindImage': {'status': 0}}], blobs=blobs)
+
+        client = SimpleNamespace(query_stream=stream)
+        with tempfile.TemporaryDirectory() as directory, patch('builtins.print'):
+            root = Path(directory)
+            paths = namespace['download_image'](client, 'id', 'Images', root)
+            self.assertEqual(paths, [root / 'image-2.png'])
+            self.assertEqual(list(root.iterdir()), paths)
+            self.assertEqual(paths[0].read_bytes(), b'complete')
 
     def test_http_example_does_not_publish_failed_results(self):
         namespace = runpy.run_path(str(EXAMPLES / 'rest_api/rest_api.py'))
@@ -168,7 +191,7 @@ class ExampleCompatibilityTests(unittest.TestCase):
 
         @contextmanager
         def stream(commands):
-            header = {"version": 3, "status": 500, "outcome": "unknown",
+            header = {"version": 4, "status": 500, "outcome": "unknown",
                       "code": "write_unconfirmed"}
             yield SimpleNamespace(header=header, json=QueryResults([], header), blobs=None)
 

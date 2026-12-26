@@ -12,15 +12,20 @@ This SDK includes comprehensive utilities to efficiently ingest and retrieve dat
 ## Connecting and querying
 
 Install `aperturedb==1.0.2.*` for applications that connect to ApertureDB
-0.20.0 and 1.0.0. The connector selects the protocol before signing in.
+0.20.0 and servers using query protocol v4. The connector selects the protocol before signing in.
 The default `Connector` uses native TCP with TLS. For HTTPS use `ConnectorRest`
 or a profile with `use_rest=True`. Connect to the public proxy in either case.
 
 `results, blobs = client.query(commands, blobs)` returns the command array and
 output files. Read `results.header` for the query status, outcome and any error
 code. With `query_stream()`, use `result.header` and `result.json` before
-consuming `result.blobs`. If a write returns `write_unconfirmed` or the
-connection drops, check what was saved before retrying.
+consuming `result.blobs`. A file the server cannot prepare appears in its
+original slot as a dict with `status` −1 and an `info` message. If delivery
+fails after it starts, `query()` returns a dict with `successful_bytes` and
+`size` for that file. When [streaming](docs/SDK1Migration.md#stream-large-responses),
+catch `IncompleteBlobError` for that file and continue to the next one.
+If a write returns `write_unconfirmed` or the connection drops, check what
+was saved before retrying.
 
 [Query error handling](docs/SDK1Migration.md#locate-a-failed-command) explains
 how to interpret an error code, locate a failed command by zero-based
