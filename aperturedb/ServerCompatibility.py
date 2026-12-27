@@ -21,7 +21,18 @@ def descriptor_selector(class_name, *, legacy=False):
     return {"set" if legacy else "with_class": class_name}
 
 
-VECTOR_KINDS = ("flat", "ivf", "hnsw", "acorn")
+# The iteration order is the default search preference among active indexes.
+VECTOR_ENGINES = {"flat": "Flat", "ivf": "IVF",
+                  "hnsw": "HNSW", "acorn": "ACORN"}
+
+
+def vector_kind(engine):
+    """Return the native index kind for a supported descriptor engine name."""
+    kind = engine.lower() if isinstance(engine, str) else None
+    if kind not in VECTOR_ENGINES:
+        raise ValueError(
+            f"Unsupported descriptor engine {engine!r}. Choose from {', '.join(VECTOR_ENGINES.values())}.")
+    return kind
 
 
 def vector_index_commands(name, dimensions, metric, engines, metadata=None, *, legacy=False):
@@ -33,6 +44,13 @@ def vector_index_commands(name, dimensions, metric, engines, metadata=None, *, l
         raise ValueError("Descriptor dimensions must be a positive integer")
     if not engines:
         raise ValueError("Select at least one descriptor index kind")
+    for kind, settings in engines.items():
+        if kind not in VECTOR_ENGINES or not isinstance(settings, dict):
+            raise ValueError(
+                "Invalid descriptor index configuration for " + str(kind))
+        if {"dimensions", "metric", "engines"} & settings.keys():
+            raise ValueError(
+                "Engine settings must not override the vector definition")
     if legacy:
         params = {"name": name, "dimensions": int(dimensions), "metric": metric,
                   "engines": deepcopy(engines)}
@@ -41,12 +59,6 @@ def vector_index_commands(name, dimensions, metric, engines, metadata=None, *, l
         return [{"AddDescriptorSet": params}]
     commands = []
     for kind, settings in engines.items():
-        if kind not in VECTOR_KINDS or not isinstance(settings, dict):
-            raise ValueError(
-                "Invalid descriptor index configuration for " + str(kind))
-        if {"dimensions", "metric", "engines"} & settings.keys():
-            raise ValueError(
-                "Engine settings must not override the vector definition")
         params = {"dimensions": int(dimensions),
                   "metric": metric, **deepcopy(settings)}
         definition = {"target": "descriptor", "class": name, "property": "_blob",
@@ -57,9 +69,16 @@ def vector_index_commands(name, dimensions, metric, engines, metadata=None, *, l
     return commands
 
 
+def _search_kinds(engine):
+    return (vector_kind(engine),) if engine is not None else VECTOR_ENGINES
+
+
 def preferred_vector_index(indexes, engine=None, metric=None, *, include_disabled=False):
     """Prefer active indexes in engine order. Setup can also reuse a disabled definition."""
-    kinds = (engine.lower(),) if engine else VECTOR_KINDS
+    return _select_index(indexes, _search_kinds(engine), metric, include_disabled)
+
+
+def _select_index(indexes, kinds, metric, include_disabled=False):
     disabled = None
     for kind in kinds:
         for index in indexes:
@@ -97,6 +116,7 @@ def descriptor_set_indexes(client, class_name=None):
 
 def vector_index(client, class_name, engine=None, metric=None):
     """Read the matching engine and metric for a descriptor search."""
+    kinds = _search_kinds(engine)
     if is_legacy(client):
         indexes = descriptor_set_indexes(client, class_name)
     else:
@@ -104,7 +124,7 @@ def vector_index(client, class_name, engine=None, metric=None):
             "target": "descriptor", "class": class_name, "property": "_blob",
         }}], raise_on_error=True)
         indexes = response[0]["GetIndexes"].get("indexes") or []
-    index = preferred_vector_index(indexes, engine, metric)
+    index = _select_index(indexes, kinds, metric)
     if index is None:
         raise ValueError(
             "No matching vector index for descriptor class " + class_name)

@@ -71,6 +71,20 @@ class RequestBody:
         yield self.array
         yield from self.blob_records()
 
+    def native_blob_chunks(self):
+        """Coalesce small fragments without copying large uploads or padding."""
+        pending = bytearray()
+        for piece in self.blob_records():
+            if pending and len(pending) + len(piece) > CHUNK_SIZE:
+                yield pending
+                pending = bytearray()
+            if len(piece) >= CHUNK_SIZE:
+                yield piece
+            else:
+                pending.extend(piece)
+        if pending:
+            yield pending
+
     def blob_records(self):
         for length, data in self.records:
             yield BLOB_SIZE.pack(length)

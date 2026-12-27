@@ -3,6 +3,7 @@ from typing import Optional
 
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.Connector import Connector
+from aperturedb.DescriptorEngines import engines_object
 from aperturedb.ServerCompatibility import is_legacy, preferred_vector_index, vector_index_commands
 from aperturedb.Utils import Utils
 
@@ -46,7 +47,7 @@ def add_descriptor_set(client: Connector, descriptor_set: str, metric: str,
     legacy = is_legacy(client)
     metadata = properties or {}
     _execute(client, vector_index_commands(
-        descriptor_set, dimensions, metric, {engine.lower(): {}},
+        descriptor_set, dimensions, metric, engines_object([engine]),
         _set_properties(metadata) if legacy else metadata, legacy=legacy))
 
 

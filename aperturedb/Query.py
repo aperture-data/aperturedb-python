@@ -9,7 +9,8 @@ from aperturedb.Operations import Operations
 from aperturedb.Sort import Sort
 from pydantic import BaseModel
 from aperturedb.Sources import Sources
-from aperturedb.ServerCompatibility import OBJECT_TYPES, descriptor_selector, is_legacy, vector_index_commands
+from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_ENGINES, descriptor_selector,
+                                            is_legacy, vector_index_commands, vector_kind)
 from aperturedb.DescriptorEngines import engines_object, descriptor_search, knn_options
 import struct
 
@@ -592,17 +593,15 @@ class Query():
                           self.filtered_knn, legacy=legacy))
         if self.k_neighbors > 0:
             cmd_params["k_neighbors"] = self.k_neighbors
-            if self.engine:
-                cmd_params["engine"] = self.engine
-            if self.metric:
-                cmd_params["metric"] = self.metric
             if not descriptor_class:
                 raise ValueError(
                     "A descriptor class is required for nearest-neighbor search")
             if client is None:
-                if not self.engine or not self.metric:
+                if self.engine is None or not self.metric:
                     raise ValueError(
                         "Pass client= to resolve vector-index engine and metric")
+                cmd_params["engine"] = VECTOR_ENGINES[vector_kind(self.engine)]
+                cmd_params["metric"] = self.metric
             else:
                 cmd_params.update(descriptor_search(
                     client, descriptor_class, self.engine, self.metric))
@@ -613,7 +612,7 @@ class Query():
 
         self.registry_type = "_" + \
             next(name for name, value in OBJECT_TYPES.items()
-                 if value == target) if target else selector
+                 if value == target) if target and target != "entity" else selector
         if not legacy and object_type == ObjectType.DESCRIPTORSET.value:
             raise ValueError(
                 "Descriptor sets are vector indexes; use Utils.get_indexes()")

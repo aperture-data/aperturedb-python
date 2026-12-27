@@ -78,11 +78,12 @@ class Entities(Subscriptable):
                 spec.command_properties(prop="find_command"),
                 spec.command_properties(prop="blobs"),
                 r):
-            subresponse = resp[req]['entities']
+            subresponse = resp[req].get("entities", [])
             if not isinstance(subresponse, list):
                 flattened = []
                 for previtem in results[-1]:
-                    flattened.extend(subresponse[previtem["_uniqueid"]])
+                    flattened.extend(subresponse.get(
+                        previtem["_uniqueid"], []))
                 subresponse = flattened
             try:
                 entities = cls.known_entities[wc](
@@ -207,12 +208,18 @@ class Entities(Subscriptable):
         """
         result = []
         entity_class = etype.value if isinstance(etype, ObjectType) else etype
+        destination = load_entities_registry([entity_class])[entity_class]
+        source = self.db_object
+        if source == "Entity":
+            source = self.type or ObjectType.ENTITY
         for entity in self:
             params_src = {
                 "_ref": 1,
                 "unique": False,
                 "constraints": predicate("_uniqueid", "==", entity["_uniqueid"])
             }
+            if source == ObjectType.ENTITY and entity.get("_class"):
+                params_src["with_class"] = entity["_class"]
             params_dst = {
                 "is_connected_to": {
                     "ref": 1
@@ -225,18 +232,15 @@ class Entities(Subscriptable):
                 params_dst["constraints"] = constraints.constraints
 
             query = [
-                QueryBuilder.find_command(self.db_object, params=params_src),
+                QueryBuilder.find_command(source, params=params_src),
                 QueryBuilder.find_command(
                     oclass=entity_class, params=params_dst)
             ]
             res, r, b = execute_query(
                 self.client, query, [], raise_on_error=True)
-            cl = Entities
-            if entity_class in self.known_entities:
-                cl = self.known_entities[entity_class]
-
-            result.append(cl(
-                client=self.client, response=r[1][list(r[1].keys())[0]]["entities"], type=entity_class))
+            response = r[1][QueryBuilder.get_query_cmd(query[1])]
+            result.append(destination(
+                client=self.client, response=response.get("entities", []), type=entity_class))
         return result
 
     def get_object_name(self) -> str:

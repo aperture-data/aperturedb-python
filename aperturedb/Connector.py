@@ -523,7 +523,7 @@ class Connector(object):
         body = RequestBody(query_str, blobs, limit - PREFIX.size - len(header))
         prefix = PREFIX.pack(len(header), len(body.array), len(body.records))
         self.conn.sendall(prefix + header + body.array)
-        for piece in body.blob_records():
+        for piece in body.native_blob_chunks():
             self.conn.sendall(piece)
         return native_response(self._wire_input, limit, release)
 

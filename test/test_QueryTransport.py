@@ -174,6 +174,18 @@ class QueryTransportTests(unittest.TestCase):
         self.assertEqual(sent, expected)
         self.assertFalse(connection.closed)
 
+    def test_native_batches_small_records_and_passes_large_uploads_through(self):
+        large = b'x' * (CHUNK_SIZE + 1)
+        blobs = [b'a' * 512] * 256 + [large, b'', b'end']
+        db = self.connector(native([]))
+        db.query([], blobs)
+        chunks = db.conn.sent[1:]
+        self.assertEqual(b''.join(chunks), record_body(b'', blobs))
+        self.assertIn(large, chunks)
+        self.assertTrue(all(0 < len(chunk) <= CHUNK_SIZE
+                            for chunk in chunks if chunk != large))
+        self.assertLess(len(chunks), 10)
+
     def test_native_retains_following_message_bytes(self):
         db = self.connector(
             native([]) + native([{'GetStatus': {'status': 0}}]))

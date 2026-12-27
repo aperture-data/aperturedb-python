@@ -5,6 +5,7 @@ import pytest
 
 from aperturedb.DataModels import DescriptorDataModel, DescriptorSetDataModel, ImageDataModel
 from aperturedb.DescriptorEngines import descriptor_search
+from aperturedb.Entities import Entities
 from aperturedb.Query import ObjectType, Query, generate_add_query
 from aperturedb.QueryError import QueryError
 from aperturedb.Descriptors import Descriptors
@@ -18,6 +19,52 @@ def client():
     result.clone.return_value = result
     result.last_query_ok.return_value = True
     return result
+
+
+@pytest.mark.parametrize("selector", ["Person", "entity:Person"])
+@pytest.mark.parametrize("version", [1, 4])
+def test_custom_entity_adjacency_preserves_source_and_empty_groups(selector, version):
+    db = client()
+    db.protocol_version = version
+    people = [{"_uniqueid": "p1"}, {"_uniqueid": "p2"}]
+    pets = [{"_uniqueid": "pet1", "name": "Toby"}]
+    db.query.side_effect = [
+        ([{"FindEntity": {"status": 0, "entities": people}}], []),
+        ([{"FindEntity": {"status": 0, "returned": 1}},
+          {"FindEntity": {"status": 0, "entities": pets}}], []),
+        ([{"FindEntity": {"status": 0, "returned": 1}},
+          {"FindEntity": {"status": 0, "returned": 0}}], [])]
+    sources = Entities.retrieve(db, Query.spec(with_class=selector))
+    groups = sources.get_connected_entities("Pet")
+    assert [list(group) for group in groups] == [pets, []]
+    for call, row in zip(db.query.call_args_list[1:], people):
+        source, destination = call.args[0]
+        assert source["FindEntity"]["with_class"] == "Person"
+        assert source["FindEntity"]["constraints"] == [
+            "$_uniqueid", "==", row["_uniqueid"]]
+        assert destination["FindEntity"]["with_class"] == "Pet"
+        assert destination["FindEntity"]["is_connected_to"] == {"ref": 1}
+
+
+def test_grouped_query_skips_sources_without_neighbors():
+    db = client()
+    people = [{"_uniqueid": "p1"}, {"_uniqueid": "p2"}]
+    pets = [{"_uniqueid": "pet1"}]
+    db.query.return_value = ([
+        {"FindEntity": {"status": 0, "entities": people}},
+        {"FindEntity": {"status": 0, "entities": {"p2": pets}}}], [])
+    spec = Query.spec(with_class="Person").connected_to(
+        Query.spec(with_class="Pet", group_by_src=True))
+    assert list(Entities.retrieve(db, spec)) == pets
+
+
+def test_empty_source_collection_has_no_adjacency_queries():
+    db = client()
+    db.query.return_value = (
+        [{"FindEntity": {"status": 0, "returned": 0}}], [])
+    sources = Entities.retrieve(db, Query.spec(with_class="Person"))
+    assert sources.get_connected_entities("Pet") == []
+    db.query.assert_called_once()
 
 
 def test_descriptor_selector_names_the_class():

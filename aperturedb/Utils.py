@@ -6,7 +6,7 @@ from aperturedb.Query import QueryBuilder
 from aperturedb.Constraints import predicate, to_expression
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.DescriptorEngines import engines_object
-from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_KINDS, connection_selector,
+from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_ENGINES, connection_selector,
                                             descriptor_selector, descriptor_set_indexes, is_legacy,
                                             schema_for_display, vector_index_commands)
 from tqdm import tqdm
@@ -676,11 +676,13 @@ class Utils(object):
             configured = {kind if kind is not None else "hnsw": {}
                           if params is None else params}
         else:
+            if isinstance(engines, str):
+                engines = [engines]
             configured = engines if isinstance(engines, dict) else engines_object(
                 engines or ["HNSW"])
+        query = vector_index_commands(class_name, dimensions, metric,
+                                      configured, metadata, legacy=is_legacy(self.client))
         try:
-            query = vector_index_commands(class_name, dimensions, metric,
-                                          configured, metadata, legacy=is_legacy(self.client))
             self.execute(query, success_statuses=[0, 2])
         except Exception:
             return False
@@ -715,7 +717,7 @@ class Utils(object):
             return descriptor_set_indexes(self.client, class_name)
         return [index for index in self.get_indexes(target="descriptor", class_name=class_name,
                                                     property_key="_blob")
-                if index["kind"] in VECTOR_KINDS]
+                if index["kind"] in VECTOR_ENGINES]
 
     def count_descriptorsets(self) -> int:
         """
