@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from math import isfinite
 from typing import List, Tuple, Union
 
 from aperturedb.Constraints import Constraints, predicate
@@ -80,6 +81,13 @@ def get_handlers():
     return source_url_handlers
 
 
+def _clip_time_offset(seconds: float) -> str:
+    whole_seconds, micros = divmod(round(seconds * 1_000_000), 1_000_000)
+    minutes, seconds = divmod(whole_seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{micros:06d}"
+
+
 def get_specific(obj: BaseModel) -> dict:
     """This function is used to get the specific parameters for the object.
     Example: For a Descriptor object, the vector is packed into a blob.
@@ -91,15 +99,20 @@ def get_specific(obj: BaseModel) -> dict:
             RangeType.FRACTION: "time_fraction_range"
         }
         start, stop = obj.start, obj.stop
+        if not (0 <= start < stop and isfinite(stop)):
+            raise ValueError(
+                "Clip ranges require finite values with 0 <= start < stop")
         if obj.range_type == RangeType.TIME:
-            start, stop = int(start), int(stop)
-            start = "{:0>2}:{:0>2}:{:0>2}".format(
-                start // 3600, (start // 60) % 60, start % 60)
-            stop = "{:0>2}:{:0>2}:{:0>2}".format(
-                stop // 3600, (stop // 60) % 60, stop % 60)
+            start, stop = _clip_time_offset(start), _clip_time_offset(stop)
+            if start == stop:
+                raise ValueError(
+                    "Clip endpoints must differ at microsecond precision")
         elif obj.range_type == RangeType.FRAME:
-            start = int(obj.start)
-            stop = int(obj.stop)
+            if int(start) != start or int(stop) != stop:
+                raise ValueError("Frame numbers must be integers")
+            start, stop = int(start), int(stop)
+        elif obj.range_type == RangeType.FRACTION and stop > 1:
+            raise ValueError("Clip fractions must be between 0 and 1")
         return {
             range_types[obj.range_type]: {
                 "start": start,

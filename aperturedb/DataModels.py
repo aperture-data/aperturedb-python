@@ -38,16 +38,19 @@ class ImageDataModel(BlobDataModel):
 
 
 class ClipDataModel(IdentityDataModel):
-    """Base class for all clip objects in ApertureDB.
+    """A clip covers [start, stop), excluding the stop position.
+
+    Use zero-based frame numbers, seconds rounded to microseconds or
+    fractions of the video's duration between 0 and 1.
     """
     type = ObjectType.CLIP
     range_type: Annotated[RangeType,
-                          Field(title="Range Type", description="Range type",
+                          Field(title="Range Type", description="Units of the clip endpoints",
                                 default=RangeType.TIME),
                           PropertyType.SYSTEM]
-    start: Annotated[float, Field(title="Start", description="Start point as frame, time(hh:mm:ss.uuuuuu) or fraction"),
+    start: Annotated[float, Field(title="Start", description="Inclusive frame number, seconds or fraction"),
                      PropertyType.SYSTEM]
-    stop: Annotated[float, Field(title="Stop", description="Stop point as frame, time(hh:mm:ss.uuuuuu) or fraction"),
+    stop: Annotated[float, Field(title="Stop", description="Exclusive frame number, seconds or fraction"),
                     PropertyType.SYSTEM]
 
 

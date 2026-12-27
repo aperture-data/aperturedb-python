@@ -63,6 +63,7 @@ The following files are under *loading_with_models*
 
 | File | Description | instructions |
 | -----| ------------| -----|
+| add_video_model.py | Add a video with clip embeddings using adjacent `[start, stop)` ranges in seconds | Run `python add_video_model.py` from `loading_with_models` |
 | models.ipynb | A notebook with some sample code to add data using models | Also available to read at [Aperturedb model example](https://docs.aperturedata.io/guides/data/data-models)|
 
 ## Connecting the examples

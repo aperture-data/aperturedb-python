@@ -401,6 +401,20 @@ names the `Order` property that receives the sum. To sum a property of the
 A `GetAggregates` filter such as `{"class":{"src":"Order"}}`
 returns definitions in the same format as the `CreateAggregate` body.
 
+## Video and clip ranges
+
+ApertureDB 1.0 includes the start of a range and excludes its stop. For
+example, `Operations().interval(0, 6, 2)` selects frames 0, 2 and 4. A
+subsequent `.frames([1, 2])` selects frames 2 and 4 from that result. Any
+positive integer step is valid, even when it selects only the first frame.
+
+Use `0 <= start < stop` for all clip ranges. In `ClipDataModel`, choose
+`RangeType.FRAME` for zero-based frame numbers, `RangeType.FRACTION` for
+fractions of the duration between 0 and 1, or `RangeType.TIME` for seconds.
+The SDK rounds seconds to microseconds, so a stop of `244.3441` becomes
+`00:04:04.344100`. Adjacent clips can share an endpoint without repeating
+a frame.
+
 ## Loaders and model queries
 
 Media CSV loaders need an application class:

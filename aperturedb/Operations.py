@@ -108,6 +108,18 @@ class Operations(object):
         return self
 
     def interval(self, start: int, stop: int, step: int) -> Operations:
+        """Select zero-based frame positions in range(start, stop, step).
+
+        The start is included and the stop is excluded. Any positive step
+        is valid, including one larger than the interval.
+        """
+        if any(type(value) is not int for value in (start, stop, step)):
+            raise ValueError(
+                "Frame intervals require integer positions and step")
+        if not 0 <= start < stop:
+            raise ValueError("Frame intervals require 0 <= start < stop")
+        if step <= 0:
+            raise ValueError("Frame interval step must be positive")
 
         op = {
             "type": "interval",

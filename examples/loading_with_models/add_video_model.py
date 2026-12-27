@@ -31,7 +31,7 @@ class VideoClipsModel(VideoDataModel):
 def save_video_details_to_aperturedb(URL: str, clips, collection):
     video = VideoClipsModel(url=URL, title="Ecommerce v2.5",
                             description="Ecommerce v2.5 video with clips by Marengo26")
-    # Use the embeddings to create the video clips, and add them to the video object
+    # Offsets are seconds. Each exclusive end is the next clip's start.
     for clip in clips:
         video.clips.append(ClipEmbeddingModel(
             range_type=RangeType.TIME,

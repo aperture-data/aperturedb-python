@@ -14,14 +14,14 @@ import pandas as pd
 from aperturedb.BBoxDataCSV import BBoxDataCSV
 from aperturedb.BlobDataCSV import BlobDataCSV
 from aperturedb.ConnectionDataCSV import ConnectionDataCSV
-from aperturedb.DataModels import DescriptorDataModel, DescriptorSetDataModel, ImageDataModel
+from aperturedb.DataModels import ClipDataModel, DescriptorDataModel, DescriptorSetDataModel, ImageDataModel
 from aperturedb.DescriptorDataCSV import DescriptorDataCSV
 from aperturedb.DescriptorSetDataCSV import DescriptorSetDataCSV
 from aperturedb.ImageDataCSV import ImageDataCSV
 from aperturedb.ParallelLoader import ParallelLoader
 from aperturedb.ParallelQuery import ParallelQuery
 from aperturedb.PolygonDataCSV import PolygonDataCSV
-from aperturedb.Query import ObjectType, Query, QueryBuilder, generate_add_query
+from aperturedb.Query import ObjectType, Query, QueryBuilder, RangeType, generate_add_query
 from aperturedb.VideoDataCSV import VideoDataCSV
 from aperturedb.ServerCompatibility import is_legacy
 
@@ -568,6 +568,34 @@ class TypedGenerators(unittest.TestCase):
                         self.assertTrue(client.last_query_ok(), answer)
                     finally:
                         client.close()
+
+    def test_clip_model_preserves_exclusive_stop_and_subsecond_offsets(self):
+        for kind, field, start, stop, expected in (
+                (RangeType.FRAME, "frame_number_range", 9, 10, (9, 10)),
+                (RangeType.FRACTION, "time_fraction_range", 0.25, 1.0, (0.25, 1.0)),
+                (RangeType.TIME, "time_offset_range", 240.000001, 244.3441,
+                 ("00:04:00.000001", "00:04:04.344100")),
+                (RangeType.TIME, "time_offset_range", 3599.75, 3600,
+                 ("00:59:59.750000", "01:00:00.000000"))):
+            with self.subTest(kind=kind, start=start, stop=stop):
+                clip = ClipDataModel(range_type=kind, start=start, stop=stop)
+                commands, blobs, _ = generate_add_query(
+                    clip, index=2, parent=1)
+                body = commands[0]["AddClip"]
+                self.assertEqual(body["video_ref"], 1)
+                self.assertEqual(
+                    body[field], {"start": expected[0], "stop": expected[1]})
+                self.assertEqual(blobs, [])
+
+    def test_clip_model_rejects_invalid_ranges(self):
+        for kind, start, stop in (
+                (RangeType.FRAME, -1, 1), (RangeType.FRAME, 0.25, 1),
+                (RangeType.FRAME, 2, 2), (RangeType.FRACTION, 0, 1.5),
+                (RangeType.FRACTION, 0.5, 0.25), (RangeType.TIME, 1, 1),
+                (RangeType.TIME, 1, 1.0000001)):
+            with self.subTest(kind=kind, start=start, stop=stop), self.assertRaises(ValueError):
+                clip = ClipDataModel(range_type=kind, start=start, stop=stop)
+                generate_add_query(clip, index=2, parent=1)
 
     def test_descriptor_model_preserves_engine_settings_and_metadata(self):
         model = DescriptorSetDataModel(name="Embeddings", dimensions=8,

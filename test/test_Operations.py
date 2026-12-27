@@ -59,15 +59,27 @@ class TestOperations:
         assert op.get_operations_arr() == [
             {"type": "interval", "start": 0, "stop": 100, "step": 2}]
 
+    def test_interval_can_select_a_single_frame_with_a_large_step(self):
+        op = Operations().interval(start=7, stop=8, step=100)
+        assert op.get_operations_arr() == [
+            {"type": "interval", "start": 7, "stop": 8, "step": 100}]
+
+    @pytest.mark.parametrize("start, stop, step", [
+        (0, 1, 0), (0, 1, -1), (0, 1, 1.5), (-1, 2, 1), (2, 2, 1), (3, 2, 1)])
+    def test_interval_rejects_invalid_ranges_and_steps(self, start, stop, step):
+        with pytest.raises(ValueError):
+            Operations().interval(start, stop, step)
+
     def test_threshold(self):
         op = Operations().threshold(value=128)
         assert op.get_operations_arr() == [{"type": "threshold", "value": 128}]
 
     def test_frames_after_interval(self):
-        op = Operations().interval(start=0, stop=6, step=2).frames([1, 3])
+        # [0, 6) at step 2 yields frames 0, 2 and 4.
+        op = Operations().interval(start=0, stop=6, step=2).frames([1, 2])
         assert op.get_operations_arr() == [
             {"type": "interval", "start": 0, "stop": 6, "step": 2},
-            {"type": "frames", "numbers": [1, 3]}
+            {"type": "frames", "numbers": [1, 2]}
         ]
 
     def test_chained_operations(self):
