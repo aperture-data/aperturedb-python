@@ -39,11 +39,9 @@ class CSVParser(Subscriptable):
     on errors in response_handlers, so the default behavior is to log the error and continue.
     If you want to break on errors, set strict_response_validation to True.
 
-    On server 1.0 media loaders require an explicit ``class_name="Assets"``.
+    Media loaders require an explicit ``class_name="Assets"``.
     Descriptor CSV rows use their ``set`` column as the descriptor class.
     """
-
-    _legacy = False
 
     def __init__(self,
                  filename: str,
@@ -126,8 +124,6 @@ class CSVParser(Subscriptable):
         return self.class_name
 
     def _media_indices(self, object_type):
-        if self._legacy:
-            return {"entity": {"_" + object_type: self.get_indexed_properties()}}
         from aperturedb.ServerCompatibility import OBJECT_TYPES
         return {"entity": {OBJECT_TYPES[object_type] + ":" + self._media_class(object_type):
                            self.get_indexed_properties()}}
@@ -196,7 +192,7 @@ class CSVParser(Subscriptable):
         operation = next((value for value in ("Add", "Find", "Update", "Delete")
                           if self.command.startswith(value)), None)
         object_type = self.command[len(operation):] if operation else None
-        if not self._legacy and object_type in {"Image", "Video", "Blob", "Frame", "Clip", "BoundingBox", "Polygon"}:
+        if object_type in {"Image", "Video", "Blob", "Frame", "Clip", "BoundingBox", "Polygon"}:
             custom_fields["class" if operation ==
                           "Add" else "with_class"] = self._media_class(object_type)
         query = {

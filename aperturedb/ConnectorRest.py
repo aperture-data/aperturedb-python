@@ -30,11 +30,9 @@ import requests
 
 from typing import Optional
 
-from aperturedb import _protocol_v1
 from aperturedb.Connector import Connector
 from aperturedb.Configuration import Configuration
-from aperturedb._query_wire import (
-    ProtocolError, PROTOCOL_VERSION, RequestBody, http_response)
+from aperturedb._query_wire import PROTOCOL_VERSION, RequestBody, http_response
 
 
 class ConnectorRest(Connector):
@@ -93,24 +91,18 @@ class ConnectorRest(Connector):
             self.http_session = None
         super().close()
 
-    def _post(self, query_str, blobs, *, discover=False):
-        headers = {}
+    def _post(self, query_str, blobs):
+        body = RequestBody(query_str, blobs, self._message_limit())
+        headers = {"Content-Type": "application/json",
+                   "ApertureDB-Version": str(PROTOCOL_VERSION),
+                   "ApertureDB-Array-Size": str(len(body.array)),
+                   "ApertureDB-Blob-Count": str(len(body.records))}
         session = self.shared_data.session
-        if not discover and session is not None:
+        if session is not None:
             headers['Authorization'] = "Bearer " + session.session_token
-        if self._protocol_version == _protocol_v1.VERSION:
-            payload = {"files": _protocol_v1.http_files(
-                query_str, blobs, self._message_limit())}
-        else:
-            body = RequestBody(query_str, blobs, self._message_limit())
-            headers.update({"Content-Type": "application/json",
-                            "ApertureDB-Version": str(PROTOCOL_VERSION),
-                            "ApertureDB-Array-Size": str(len(body.array)),
-                            "ApertureDB-Blob-Count": str(len(body.records))})
-            payload = {"data": body}
         return self.http_session.post(
-            self.url, headers=headers, **payload, stream=True,
-            allow_redirects=False, timeout=10 if discover else None,
+            self.url, headers=headers, data=body, stream=True,
+            allow_redirects=False,
             verify=(self.config.ca_cert or True) if self.use_ssl and self.config.verify_hostname else False)
 
     def _read_http_response(self, response, release):
@@ -123,8 +115,6 @@ class ConnectorRest(Connector):
             else:
                 release(success)
 
-        if self._protocol_version == _protocol_v1.VERSION:
-            return _protocol_v1.http_response(response, self._message_limit(), finished)
         return http_response(response, self._message_limit(), finished)
 
     def _start_query_response(self, query_str, blobs, release):
@@ -136,22 +126,7 @@ class ConnectorRest(Connector):
             raise
 
     def _connect(self):
+        # requests establishes the connection on the first HTTP request.
         if self.http_session is None:
             self.http_session = requests.Session()
-        # Probe with an empty query before sending credentials or user commands.
-        # A bare 400 warrants a v1 probe, never a retry of an actual query.
-        self._protocol_version = PROTOCOL_VERSION
-        response = self._post("[]", [], discover=True)
-        if response.status_code == 400 and not any(
-                key.lower().startswith("aperturedb-") for key in response.headers):
-            response.close()
-            self._protocol_version = _protocol_v1.VERSION
-            response = self._post("[]", [], discover=True)
-        try:
-            with self._read_http_response(response, lambda _: None) as stream:
-                if next(stream.blobs, None) is not None:
-                    raise ProtocolError(
-                        "Protocol discovery returned unexpected blobs")
-            self.connected = True
-        finally:
-            response.close()
+        self.connected = True

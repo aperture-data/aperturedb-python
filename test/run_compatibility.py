@@ -68,7 +68,7 @@ def read_endpoints():
     return endpoints
 
 
-def wait_for_endpoint(endpoint, protocol_version=4):
+def wait_for_endpoint(endpoint):
     """Wait for an authenticated query to reach the database through the gateway."""
     from aperturedb.Connector import Connector
     from aperturedb.ConnectorRest import ConnectorRest
@@ -86,8 +86,7 @@ def wait_for_endpoint(endpoint, protocol_version=4):
                    if not endpoint.get("rest") else {})
             )) as client:
                 response, _ = client.query([{"GetStatus": {}}])
-                if (response.header["version"] == protocol_version
-                        and client.last_query_ok() and len(response) == 1
+                if (response.header["version"] == 4 and client.last_query_ok() and len(response) == 1
                         and isinstance(response[0], dict)
                         and isinstance(response[0].get("GetStatus"), dict)
                         and response[0]["GetStatus"].get("status") == 0):

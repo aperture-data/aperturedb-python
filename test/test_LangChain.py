@@ -34,7 +34,6 @@ def store():
     result.descriptor_class = 'Recipes'
     result.batch_size = 2
     result.connection = SimpleNamespace()
-    result._legacy = False
     result._execute = Mock(return_value=([], []))
     return result
 

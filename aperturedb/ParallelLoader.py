@@ -45,9 +45,9 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
 
         Returns:
             dict: A dictionary of the form ``{"entity": {"class_name": {"property_name"}}}``.
-            For 1.0 connection indexes, the keys under ``"connection"`` are tuples
+            For connection indexes, the keys under ``"connection"`` are tuples
             containing the connection class, source type and class, and destination type
-            and class, in that order. On 0.20 the key is the connection class name.
+            and class, in that order.
         """
 
         indexes = {}
@@ -86,8 +86,8 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
         }
         ```
 
-        Generators return connection indexes as ``CreateIndex`` commands.
-        On server 1.0 they include both endpoint classes. Ordered indexes specified only by
+        Connection indexes select both endpoint classes, so generators return
+        them as ``CreateIndex`` commands. Ordered indexes specified only by
         target, class, property and kind are automatic constraint indexes.
         Existing definitions stay disabled during ingestion if requested.
         Commands with explicit options are sent unchanged.

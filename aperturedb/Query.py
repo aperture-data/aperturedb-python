@@ -10,7 +10,7 @@ from aperturedb.Sort import Sort
 from pydantic import BaseModel
 from aperturedb.Sources import Sources
 from aperturedb.ServerCompatibility import (OBJECT_TYPES, VECTOR_ENGINES, descriptor_selector,
-                                            is_legacy, vector_index_commands, vector_kind)
+                                            vector_index_commands, vector_kind)
 from aperturedb.DescriptorEngines import engines_object, descriptor_search, knn_options
 import struct
 
@@ -136,7 +136,7 @@ def generate_add_query(
         cached: List[str] = None,
         source_field: str = None,
         index: int = 1,
-        parent: int = 0, *, client=None) -> Tuple[List[object], List[bytearray], int]:
+        parent: int = 0) -> Tuple[List[object], List[bytearray], int]:
     """
     Takes the user model, and builds out a sequence of commands that creates
     a similar structure on ApertureDB's graph. For example, given the following
@@ -170,7 +170,6 @@ def generate_add_query(
         source_field (str, optional): Preserves the relevant connection information from user objects. Defaults to None.
         index (int, optional): The index to start creating references from. Defaults to 1.
         parent (int, optional): The parent of the current node. Defaults to None.
-        client (Connector, optional): Build commands for this server. Defaults to ApertureDB 1.0.
 
     Returns:
         tuple : Contains 3 items:
@@ -179,7 +178,6 @@ def generate_add_query(
             * index, adjusting the count of children + self for the number of commands
               in current query
     """
-    legacy = is_legacy(client)
     source_url_handlers = get_handlers()
     if cached == None:
         cached = []
@@ -210,12 +208,12 @@ def generate_add_query(
             elif isinstance(subobj, list):
                 for i, si in enumerate(subobj):
                     q, b, index = generate_add_query(
-                        si, cached=cached, source_field=f"{p}[{i}]", index=index + 1, parent=cindex, client=client)
+                        si, cached=cached, source_field=f"{p}[{i}]", index=index + 1, parent=cindex)
                     dependents_blobs.extend(b)
                     dependents.extend(q)
             else:
                 q, b, index = generate_add_query(
-                    subobj, cached=cached, source_field=f"{p}", index=index + 1, parent=cindex, client=client)
+                    subobj, cached=cached, source_field=f"{p}", index=index + 1, parent=cindex)
                 dependents.extend(q)
                 dependents_blobs.extend(b)
 
@@ -227,7 +225,7 @@ def generate_add_query(
         engines = getattr(obj, "engines", None)
         commands = vector_index_commands(
             obj.name, obj.dimensions, ["CS"] if metric is None else metric,
-            engines_object("IVF") if engines is None else engines, props, legacy=legacy)
+            engines_object("IVF") if engines is None else engines, props)
         return commands, [], index
 
     # We still want to create dummy Add* commands so that references
@@ -239,10 +237,10 @@ def generate_add_query(
             "id", "==", props["id"] if "id" in props else obj.id),
     }
     if obj.type == ObjectType.DESCRIPTOR:
-        params["set" if legacy else "class"] = obj.set.name
+        params["class"] = obj.set.name
     else:
         params.update(specific_params)
-    if not legacy and obj.type != ObjectType.ENTITY:
+    if obj.type != ObjectType.ENTITY:
         class_name = params.get("class", getattr(
             obj, "class_name", None) or type(obj).__name__)
         if not isinstance(class_name, str) or not class_name or class_name.startswith("_"):
@@ -262,8 +260,7 @@ def generate_add_query(
                     params["constraints"] = params["if_not_found"]
                     params.pop("if_not_found", None)
                 params.pop("properties", None)
-                if not legacy:
-                    params["with_class"] = params.pop("class")
+                params["with_class"] = params.pop("class")
                 query.append(
                     QueryBuilder.find_command(obj.type.value, params=params))
         if obj.type in [ObjectType.IMAGE, ObjectType.VIDEO, ObjectType.BLOB]:
@@ -541,7 +538,6 @@ class Query():
         self.filtered_knn = filtered_knn
 
     def query(self, client=None) -> List[dict]:
-        legacy = is_legacy(client)
         object_type = self.db_object.value if isinstance(
             self.db_object, ObjectType) else self.db_object
         if self.with_class:
@@ -578,19 +574,11 @@ class Query():
         if self.set or target == "descriptor" or object_type == ObjectType.DESCRIPTOR.value:
             selector = ObjectType.DESCRIPTOR.value
             if descriptor_class:
-                cmd_params.update(descriptor_selector(
-                    descriptor_class, legacy=legacy))
-        elif self.with_class:
-            scoped_media = target not in (None, "entity", "connection") or object_type not in (
-                "Entity", ObjectType.CONNECTION.value)
-            if legacy and scoped_media:
-                raise ValueError(
-                    "ApertureDB 0.20 does not support application classes for media")
-            if object_type != "Entity":
-                cmd_params["with_class"] = self.with_class
+                cmd_params.update(descriptor_selector(descriptor_class))
+        elif self.with_class and object_type != "Entity":
+            cmd_params["with_class"] = self.with_class
 
-        cmd_params.update(knn_options(self.max_exact_scan,
-                          self.filtered_knn, legacy=legacy))
+        cmd_params.update(knn_options(self.max_exact_scan, self.filtered_knn))
         if self.k_neighbors > 0:
             cmd_params["k_neighbors"] = self.k_neighbors
             if not descriptor_class:
@@ -613,7 +601,7 @@ class Query():
         self.registry_type = "_" + \
             next(name for name, value in OBJECT_TYPES.items()
                  if value == target) if target and target != "entity" else selector
-        if not legacy and object_type == ObjectType.DESCRIPTORSET.value:
+        if object_type == ObjectType.DESCRIPTORSET.value:
             raise ValueError(
                 "Descriptor sets are vector indexes; use Utils.get_indexes()")
         cmd = QueryBuilder.find_command(

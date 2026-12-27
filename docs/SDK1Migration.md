@@ -6,16 +6,7 @@ sidebar_position: 1
 
 # Connections, queries and streaming
 
-Python SDK 1.0.2 supports ApertureDB 0.20.0 and servers using query protocol v4. Install with
-`pip install -U "aperturedb==1.0.2.*"`. The SDK detects the server before
-authentication. Check `client.protocol_version` for the selected protocol.
-
-| Server | Native transport | HTTP response | Session renewal |
-| --- | --- | --- | --- |
-| 0.20.0 | Hello v1 and protobuf | JSON with base64 blobs | Refresh token |
-| Protocol v4 | Direct TLS and protocol v4 | JSON array followed by binary records | Sign in again |
-
-
+The Python SDK requires ApertureDB query protocol version 4.
 Use `Connector` for native TCP with TLS or `ConnectorRest` for HTTPS.
 A profile can select HTTPS with `use_rest=True`. Connect to the public
 proxy on the configured port. Native TLS starts when the connection opens.
@@ -31,17 +22,6 @@ commands ran. If the connection fails after transmission, inspect committed
 effects before retrying a write. The SDK leaves that retry to the caller.
 Dataset wrappers follow the same rule and create independent sessions in forked
 workers before sending queries.
-
-On 0.20.0, `query_stream()` exposes the buffered response through the same
-iterator. The SDK supplies a version 1 result header with outcome `applied`
-for successful reads and writes. A transaction failure
-can lack a command position and a commit outcome. In that case the SDK
-returns an empty result array, sets `outcome` to `unknown`, and preserves
-the server's message in `header["info"]`. Check what was saved before retrying.
-Only an explicit session rejection allows automatic renewal and retry.
-The `token_lifetime` option and signed tokens require server 1.0.0.
-
-### Protocol v4 file results
 
 Each entry in `output_blobs` is a `bytes` object, including `b""` for an
 empty file, or an error dict such as
@@ -109,9 +89,6 @@ same ordered list. Keep every command's input in its original position.
 Use these types from `aperturedb.types`. The SDK rejects dictionaries
 as uploads, including error objects from an earlier response.
 
-On ApertureDB 0.20.0, either type raises `ValueError` before the SDK sends
-the command array.
-
 For a correctly framed upload error or incomplete upload, a command that
 needs unavailable data gets `status` set to `-1`, an `info` message and the
 zero-based `blob_index`. The same applies to commands that need its result.
@@ -164,7 +141,7 @@ with client.query_stream(commands, [PartialUpload(prefix, file_size)]) as reply:
 
 The returned `QueryResults` is a list with a `header` attribute. Read
 `results.header` for this submission or `client.response_header` for the
-most recent response. The 1.0.0 query header contains `version`, `status` and
+most recent response. The query header contains `version`, `status` and
 `outcome`. Errors add `code`. If `code` is `blob_count_mismatch`, compare
 `expected_blobs` and `received_blobs`.
 
@@ -313,8 +290,6 @@ results. With `stalled`, any writes still committed. Never repeat them.
 
 ## Stream large responses
 
-The following example uses incremental delivery on 1.0.0.
-
 ```python
 from shutil import copyfileobj
 from tempfile import TemporaryFile
@@ -358,13 +333,7 @@ connector to run another query while a stream is active.
 
 ## Classes, descriptors and helpers
 
-Raw queries use the connected server's command language. The SDK does
-not translate user commands. On 0.20.0, use descriptor sets and pass
-`set` when searching for descriptors. Do not add a media class to `AddImage`,
-`AddVideo` or `AddBlob`. SDK wrappers and loaders select command forms
-from the connector. Offline builders default to 1.0.0.
-
-The following examples use ApertureDB 1.0.0. Specify the application class
+Raw queries use the ApertureDB 1.0 command API. Specify the application class
 on additions, use array-expression constraints, and put `limit` and `sort` at
 the command level.
 Owner selectors use `image_ref`/`video_ref` when finding regions or video parts,
@@ -513,7 +482,7 @@ such as `entity:People@id` and `image:Photos@id`.
 Model application classes use their Python model names, with an optional
 `class_name` override. Specialized query wrappers honor `with_class`, and
 generic builders accept type-qualified selectors. Custom `generate_query()`
-implementations must emit commands for the connected server.
+implementations must emit ApertureDB 1.0 commands.
 
 PyTorch and TensorFlow dataset wrappers page with `offset` and `limit`. The
 query must be read-only, and `batch_size` controls each client page. Keep the

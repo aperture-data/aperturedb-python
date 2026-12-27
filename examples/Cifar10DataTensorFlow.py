@@ -10,8 +10,6 @@ class Cifar10DataTensorFlow(TensorFlowData):
     [Cifar10 (tensorflow.datasets)](https://www.tensorflow.org/datasets/catalog/cifar10)**
     """
 
-    _legacy = False
-
     def __init__(self):
         (x_train, y_train), (x_test, y_test) = tf.keras.datasets.cifar10.load_data()
         self.x = tf.concat([x_train, x_test], axis=0)
@@ -25,13 +23,12 @@ class Cifar10DataTensorFlow(TensorFlowData):
         x, y = self.x[idx], self.y[idx]
         q = [{
             "AddImage": {
-                "_ref": 1
+                "_ref": 1,
+                "class": "Cifar10Image"
             }
         }]
         q[0]["AddImage"]["properties"] = {
             "label": str(y.numpy()),
             "train": True if idx < self.train_len else False
         }
-        if not self._legacy:
-            q[0]["AddImage"]["class"] = "Cifar10Image"
         return q, [np_arr_img_to_bytes(x.numpy())]

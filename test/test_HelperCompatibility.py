@@ -51,7 +51,6 @@ def exercise_vectors(endpoint):
     eclass = prefix + 'Owners'
     edge = prefix + 'Links'
     db = endpoint_client(endpoint)
-    legacy = db.protocol_version == 1
     utils = Utils(db)
     created = False
     removed = False
@@ -61,7 +60,7 @@ def exercise_vectors(endpoint):
         assert created
         assert utils.create_vector_index(dclass, 2, metric=['L2'], engines={
                                          'flat': {}}, metadata={'review_label': prefix})
-        body = {'set' if legacy else 'class': dclass}
+        body = {'class': dclass}
         q = [{'AddEntity': {'class': eclass, '_ref': 1, 'properties': {'owner_label': prefix}}},
              {'AddDescriptor': {**body, '_ref': 2,
                                 'properties': {'review_rank': 0, 'review_name': 'near'}}},
@@ -86,18 +85,17 @@ def exercise_vectors(endpoint):
         assert len(desc.response) == 1, desc.response
         indexes = utils.get_vector_indexes(dclass)
         assert indexes[0]['metadata']['review_label'] == prefix, indexes
-        if not legacy:
-            assert utils.create_entity_index(
-                'descriptor:' + dclass, 'review_rank')
-            classes = {'src': eclass, 'connection': edge, 'dst': dclass}
-            target = {'src': 'entity', 'dst': 'descriptor'}
-            assert utils.create_connection_index(
-                classes, 'link_rank', target=target)
-            selected = utils.get_indexes(target='connection', class_name=edge)
-            assert selected and isinstance(
-                selected[0]['target'], dict), selected
+        assert utils.create_entity_index(
+            'descriptor:' + dclass, 'review_rank')
+        classes = {'src': eclass, 'connection': edge, 'dst': dclass}
+        target = {'src': 'entity', 'dst': 'descriptor'}
+        assert utils.create_connection_index(
+            classes, 'link_rank', target=target)
+        selected = utils.get_indexes(target='connection', class_name=edge)
+        assert selected and isinstance(
+            selected[0]['target'], dict), selected
         display = schema_for_display(utils.get_schema())
-        nodekey = eclass if legacy else 'entity:' + eclass
+        nodekey = 'entity:' + eclass
         assert nodekey in display['entities']['classes'], display
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -105,20 +103,19 @@ def exercise_vectors(endpoint):
         assert eclass in out.getvalue(), out.getvalue()
         graph = utils.visualize_schema()
         assert eclass in graph.source, graph.source
-        if not legacy:
-            aggregate = {"target": target, "class": classes, "direction": "out",
-                         "output_property": "descriptor_count"}
-            okay(db.query([{"CreateAggregate": {
-                **aggregate, "operation": "count", "input_connection_expression": 1}}])[0])
-            try:
-                assert not utils.remove_descriptorset(dclass)
-                assert utils.count_descriptors_in_set(dclass) == 2
-                assert utils.count_connections(edge) == 1
-                assert {index["property"] for index in utils.get_indexes(
-                    target="descriptor", class_name=dclass)} == {"_blob", "review_rank"}
-                assert utils.get_indexes(target="connection", class_name=edge)
-            finally:
-                okay(db.query([{"RemoveAggregate": aggregate}])[0])
+        aggregate = {"target": target, "class": classes, "direction": "out",
+                     "output_property": "descriptor_count"}
+        okay(db.query([{"CreateAggregate": {
+            **aggregate, "operation": "count", "input_connection_expression": 1}}])[0])
+        try:
+            assert not utils.remove_descriptorset(dclass)
+            assert utils.count_descriptors_in_set(dclass) == 2
+            assert utils.count_connections(edge) == 1
+            assert {index["property"] for index in utils.get_indexes(
+                target="descriptor", class_name=dclass)} == {"_blob", "review_rank"}
+            assert utils.get_indexes(target="connection", class_name=edge)
+        finally:
+            okay(db.query([{"RemoveAggregate": aggregate}])[0])
         assert utils.remove_descriptorset(
             dclass), utils.client.get_last_response_str()
         removed = True
@@ -127,14 +124,13 @@ def exercise_vectors(endpoint):
             [{'FindEntity': {'with_class': eclass, 'results': {'count': True}}}])[0]
         okay(remaining)
         assert remaining[0]['FindEntity']['count'] == 1, remaining
-        if not legacy:
-            schema = utils.get_schema()
-            assert not any(n['type'] == 'descriptor' and n['class']
-                           == dclass for n in schema['nodes']), schema
-            assert not any(e['class']['connection'] ==
-                           edge for e in schema['edges']), schema
-            assert not any(i['class'] == dclass or (isinstance(i['class'], dict) and i['class']['connection'] == edge)
-                           for i in utils.get_indexes()), utils.get_indexes()
+        schema = utils.get_schema()
+        assert not any(n['type'] == 'descriptor' and n['class']
+                       == dclass for n in schema['nodes']), schema
+        assert not any(e['class']['connection'] ==
+                       edge for e in schema['edges']), schema
+        assert not any(i['class'] == dclass or (isinstance(i['class'], dict) and i['class']['connection'] == edge)
+                       for i in utils.get_indexes()), utils.get_indexes()
         assert utils.remove_descriptorset(dclass)
         results.append({'transport': cls.__name__, 'port': port,
                        'result': 'PASS', 'prefix': prefix})
@@ -159,7 +155,6 @@ def exercise_sparql(endpoint):
     edge = prefix + 'Links'
     vedge = prefix + 'VectorLinks'
     db = endpoint_client(endpoint)
-    legacy = db.protocol_version == 1
     utils = Utils(db)
     try:
         assert utils.create_vector_index(
@@ -167,8 +162,8 @@ def exercise_sparql(endpoint):
         output = io.BytesIO()
         Image.new('RGB', (2, 3), (11, 22, 33)).save(output, format='PNG')
         image = output.getvalue()
-        dbody = {'set' if legacy else 'class': vectors}
-        ibody = {} if legacy else {'class': shared}
+        dbody = {'class': vectors}
+        ibody = {'class': shared}
         q = [{'AddEntity': {'class': shared, '_ref': 1, 'properties': {'sparql_shared': prefix + 'entity'}}},
              {'AddImage': {**ibody, '_ref': 2, 'format': 'png',
                            'properties': {'sparql_shared': prefix + 'image'}}},
@@ -181,7 +176,7 @@ def exercise_sparql(endpoint):
         okay(db.query(q, [image, np.array([1., 0.], dtype=np.float32).tobytes(
         ), np.array([0., 1.], dtype=np.float32).tobytes()])[0])
         sparql = SPARQL(db, debug=True)
-        object_type = shared if legacy else 'entity:' + shared
+        object_type = 'entity:' + shared
         entity_rows = list(sparql.query(
             f'SELECT ?e ?value WHERE {{ ?e a <http://aperturedb.io/type/{quote(object_type, safe="")}>; p:sparql_shared ?value . }}'))
         assert len(entity_rows) == 1, entity_rows
@@ -196,13 +191,12 @@ def exercise_sparql(endpoint):
         assert arr.shape == (3, 2, 3), arr.shape
         assert np.all(arr == np.array([11, 22, 33])), arr
         type_name = sparql._deduce_type(uri)
-        if not legacy:
-            assert sparql._typed_categories[type_name] == (
-                'image', shared), sparql._typed_categories
-            assert sparql._make_safe_prefix(
-                'image:' + shared) != sparql._make_safe_prefix('entity:' + shared)
-            assert sparql._make_safe_prefix(
-                'image:A-B') != sparql._make_safe_prefix('image:A_2d_B')
+        assert sparql._typed_categories[type_name] == (
+            'image', shared), sparql._typed_categories
+        assert sparql._make_safe_prefix(
+            'image:' + shared) != sparql._make_safe_prefix('entity:' + shared)
+        assert sparql._make_safe_prefix(
+            'image:A-B') != sparql._make_safe_prefix('image:A_2d_B')
         knn = f'''SELECT ?d ?name ?distance WHERE {{
           ?d knn:similarTo [knn:set "{vectors}"; knn:k_neighbors 2; knn:engine "Flat"; knn:metric "L2";
                            knn:vector "[1.0,0.0]"; knn:distance ?distance]; p:sparql_vector_name ?name .
@@ -234,7 +228,6 @@ def exercise_images(endpoint):
     dc = p + 'Vectors'
     ec = p + 'Links'
     db = endpoint_client(endpoint)
-    legacy = db.protocol_version == 1
     u = Utils(db)
     try:
         assert u.create_vector_index(
@@ -242,8 +235,8 @@ def exercise_images(endpoint):
         out = io.BytesIO()
         Image.new('RGB', (2, 3), (10, 20, 30)).save(out, format='PNG')
         data = out.getvalue()
-        image = {} if legacy else {'class': ic}
-        desc = {'set' if legacy else 'class': dc}
+        image = {'class': ic}
+        desc = {'class': dc}
         q = [{'AddImage': {**image, '_ref': 1, 'format': 'png', 'properties': {'image_audit': p, 'position': 0}}},
              {'AddImage': {**image, '_ref': 2, 'format': 'png',
                            'properties': {'image_audit': p, 'position': 1}}},

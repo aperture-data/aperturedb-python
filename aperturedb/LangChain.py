@@ -17,7 +17,7 @@ from aperturedb.CommonLibrary import create_connector
 from aperturedb.Constraints import Constraints, predicate
 from aperturedb.Descriptors import Descriptors
 from aperturedb.DescriptorEngines import select_engine
-from aperturedb.ServerCompatibility import descriptor_selector, is_legacy, preferred_vector_index
+from aperturedb.ServerCompatibility import descriptor_selector, preferred_vector_index
 from aperturedb.Utils import Utils
 
 
@@ -46,7 +46,6 @@ class ApertureDB(VectorStore):
         self.embedding_function = embeddings
         self.connection = client if client is not None else create_connector()
         self.utils = Utils(self.connection)
-        self._legacy = is_legacy(self.connection)
         self.batch_size = batch_size
         definitions = self.utils.get_vector_indexes(descriptor_class)
         definition = preferred_vector_index(
@@ -88,9 +87,7 @@ class ApertureDB(VectorStore):
                                                   self.metric, [self.engine],
                                                   {"lc_" + key: value for key, value in self.properties.items()}):
                 raise RuntimeError(self.utils.client.get_last_response_str())
-        target, name = ("entity", "_Descriptor") if self._legacy else (
-            "descriptor", descriptor_class)
-        if not self.utils._create_index(target, name, "uniqueid", preserve_disabled=True):
+        if not self.utils._create_index("descriptor", descriptor_class, "uniqueid", preserve_disabled=True):
             raise RuntimeError(self.utils.client.get_last_response_str())
 
     @property
@@ -130,14 +127,14 @@ class ApertureDB(VectorStore):
                 "Embeddings must be finite vectors with the configured dimensions")
         for start in range(0, len(texts), self.batch_size):
             stop = min(start + self.batch_size, len(texts))
-            query = [{"DeleteDescriptor": {**descriptor_selector(self.descriptor_class, legacy=self._legacy),
+            query = [{"DeleteDescriptor": {**descriptor_selector(self.descriptor_class),
                       "constraints": predicate("uniqueid", "in", ids[start:stop])}}]
             for text, metadata, identifier in zip(texts[start:stop], metadatas[start:stop], ids[start:stop]):
                 properties = {"lc_" + key: ({"_json": value} if value is None or isinstance(value, (dict, list)) else value)
                               for key, value in metadata.items()}
                 properties.update(text=text, uniqueid=identifier)
                 query.append({"AddDescriptor": {
-                    "set" if self._legacy else "class": self.descriptor_class, "properties": properties}})
+                    "class": self.descriptor_class, "properties": properties}})
             self._execute(query, [vector.tobytes()
                           for vector in vectors[start:stop]])
         return ids
@@ -153,7 +150,7 @@ class ApertureDB(VectorStore):
         if not ids:
             return []
         response, _ = self._execute([{"FindDescriptor": {
-            **descriptor_selector(self.descriptor_class, legacy=self._legacy),
+            **descriptor_selector(self.descriptor_class),
             "constraints": predicate("uniqueid", "in", list(ids)),
             "results": {"all_properties": True}}}])
         return [self._document(row) for row in response[0]["FindDescriptor"].get("entities", [])]
@@ -164,7 +161,7 @@ class ApertureDB(VectorStore):
                 "Provide document IDs; use delete_vectorstore to remove the whole class")
         if ids:
             self._execute([{"DeleteDescriptor": {
-                **descriptor_selector(self.descriptor_class, legacy=self._legacy),
+                **descriptor_selector(self.descriptor_class),
                 "constraints": predicate("uniqueid", "in", list(ids))}}])
         return True
 

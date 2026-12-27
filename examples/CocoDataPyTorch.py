@@ -26,8 +26,6 @@ class CocoDataPyTorch(PyTorchData):
     [CocoDetection (torchvision.datasets)](https://pytorch.org/vision/main/generated/torchvision.datasets.CocoDetection.html#torchvision.datasets.CocoDetection)**
     """
 
-    _legacy = False
-
     def __init__(self,
                  dataset_name: str = "coco_validation_with_annotations",
                  root: str = "coco/val2017",
@@ -129,11 +127,10 @@ class CocoDataPyTorch(PyTorchData):
                         }
                     })
 
-        if not self._legacy:
-            classes = {"AddImage": "CocoImage", "AddBoundingBox": "CocoBoundingBox",
-                       "AddPolygon": "CocoPolygon"}
-            for command in q:
-                for operation, class_name in classes.items():
-                    if operation in command:
-                        command[operation]["class"] = class_name
+        classes = {"AddImage": "CocoImage", "AddBoundingBox": "CocoBoundingBox",
+                   "AddPolygon": "CocoPolygon"}
+        for command in q:
+            for operation, class_name in classes.items():
+                if operation in command:
+                    command[operation]["class"] = class_name
         return q, [blob]

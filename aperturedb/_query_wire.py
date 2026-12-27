@@ -24,8 +24,6 @@ CHUNK_SIZE = 64 * 1024
 def blob_bytes(blob):
     if isinstance(blob, Mapping):
         raise TypeError("Use UploadError or PartialUpload for a failed upload")
-    if isinstance(blob, (UploadError, PartialUpload)):
-        raise ValueError("Failed and partial uploads require protocol v4")
     return bytes(blob)
 
 
@@ -220,10 +218,6 @@ class BufferedInput:
             self.buffer = self.receive(CHUNK_SIZE)
             self.position = 0
         return bool(self.buffer)
-
-    def peek(self):
-        """Inspect the first available byte without consuming the frame."""
-        return self.buffer[self.position] if self._fill() else None
 
     def require_end(self):
         # Finish HTTP transfer framing even if the last record ended exactly

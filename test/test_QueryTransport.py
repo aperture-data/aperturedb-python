@@ -13,7 +13,6 @@ import requests
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from aperturedb import _protocol_v1
 from aperturedb.Connector import Connector, Session
 from aperturedb.ConnectorRest import ConnectorRest
 from aperturedb.QueryError import IncompleteBlobError
@@ -24,8 +23,6 @@ from aperturedb._query_wire import (
 
 
 OK = {"version": 4, "status": 200, "outcome": "completed"}
-INVALID = {"version": 4, "status": 400,
-           "outcome": "rejected", "code": "invalid_request"}
 
 
 def encode_array(metadata):
@@ -139,7 +136,6 @@ class QueryTransportTests(unittest.TestCase):
                        use_keepalive=False)
         db.conn = FakeSocket(data, fragment)
         db.connected = True
-        db._protocol_version = 4
         db._wire_input = BufferedInput(db.conn.recv)
         self.addCleanup(db.close)
         return db
@@ -399,8 +395,7 @@ class QueryTransportTests(unittest.TestCase):
                 self.assertFalse(db.connected)
                 self.assertEqual(b''.join(failed.sent).count(b'AddEntity'), 1)
                 fresh = FakeSocket(native([]))
-                probe = FakeSocket(native([], header=INVALID))
-                with patch('aperturedb.Connector.socket.socket', side_effect=[probe, fresh]):
+                with patch('aperturedb.Connector.socket.socket', return_value=fresh):
                     self.assertEqual(db.query([]), ([], []))
                 self.assertNotIn(b'AddEntity', b''.join(fresh.sent))
 
@@ -416,7 +411,7 @@ class QueryTransportTests(unittest.TestCase):
                 self.assertFalse(db.connected)
                 self.assertEqual(len(db.http_session.posts), 1)
                 self.assertEqual(db.query([]), ([], []))
-                self.assertEqual(len(db.http_session.posts), 3)
+                self.assertEqual(len(db.http_session.posts), 2)
 
     def test_json_limits_and_invalid_input(self):
         data = b' \t' + b'[' * 256 + b']' * 256
@@ -842,117 +837,17 @@ class QueryTransportTests(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 db.query([])
 
-    def test_native_discovery_reopens_after_plaintext_v4_rejection(self):
-        probe = FakeSocket(native([], header=INVALID), fragment=1)
+    def test_connection_sends_no_application_data_before_first_query(self):
         server = FakeSocket(native([]))
         db = Connector(port=55556, authenticate=False, use_ssl=False,
                        use_keepalive=False)
-        with patch("aperturedb.Connector.socket.socket", side_effect=[probe, server]):
+        with patch("aperturedb.Connector.socket.socket", return_value=server):
             db.connect()
-            self.assertTrue(probe.closed)
-            self.assertEqual(probe.sent, [struct.pack("<III", 8, 1, 1)])
             self.assertFalse(server.sent)
             result, blobs = db.query([])
             self.assertEqual(result.header, OK)
             self.assertEqual(db.response_header, OK)
         db.close()
-
-    def test_invalid_hello_cannot_send_credentials(self):
-        for data in [struct.pack("<III", 8, 2, 2), struct.pack("<III", 8, 1, 1), b"\x08"]:
-            probe = FakeSocket(data, fragment=1)
-            db = Connector(user="user", password="password",
-                           use_keepalive=False)
-            with self.subTest(data=data), patch("aperturedb.Connector.socket.socket", return_value=probe):
-                with self.assertRaises(ProtocolError):
-                    db.query([{"GetStatus": {}}])
-                self.assertEqual(probe.sent, [struct.pack("<III", 8, 1, 2)])
-                self.assertTrue(probe.closed)
-
-    def test_protobuf_partial_response_never_replays_write(self):
-        hello = struct.pack("<III", 8, 1, 1)
-        server = FakeSocket(hello + struct.pack("<I", 32) + b"x", fragment=1)
-        db = Connector(port=55556, authenticate=False,
-                       use_ssl=False, use_keepalive=False)
-        with patch("aperturedb.Connector.socket.socket", return_value=server):
-            with self.assertRaises(ProtocolError):
-                db.query([{"AddBlob": {}}], [b"binary"])
-            self.assertTrue(server.closed)
-            self.assertEqual(server.sent[0], hello)
-            self.assertEqual(b"".join(server.sent).count(b"AddBlob"), 1)
-
-    def test_http_discovery_is_unauthenticated_and_requires_a_database_envelope(self):
-        for body in [b"<html></html>", b"{}", b'{"json":[],"blobs":["!"]}']:
-            response = FakeHttpResponse(body, version=None)
-            response.headers = {"Content-Type": "application/json"}
-            db = self.rest([response])
-            db.shared_data.session = Session("private")
-            with self.subTest(body=body), self.assertRaises(ProtocolError):
-                db.connect()
-            request, = db.http_session.posts
-            self.assertNotIn("Authorization", request[1]["headers"])
-            self.assertEqual(request[1]["data"].array, b"[]")
-            self.assertTrue(response.closed)
-
-    def test_v1_rejects_explicit_uploads_before_sending(self):
-        for blob in (UploadError("failed"), PartialUpload(b'x', 5)):
-            for db in (self.rest([]), self.connector(b'')):
-                db._protocol_version = 1
-                sent = db.http_session.posts if isinstance(
-                    db, ConnectorRest) else db.conn.sent
-                with self.assertRaisesRegex(ValueError, "require protocol v4"):
-                    db.query([], [b'ok', blob])
-                self.assertFalse(sent)
-
-    def test_http_v1_probe_and_upload(self):
-        rejected = FakeHttpResponse(b"", status=400)
-        rejected.headers = {}
-
-        def legacy(body):
-            response = FakeHttpResponse(body)
-            response.headers = {"Content-Type": "application/json"}
-            return response
-
-        db = self.rest([rejected, legacy(b'{"json":[],"blobs":[]}'),
-                        legacy(b'{"json":[{"AddBlob":{"status":0}},{"FindBlob":{"status":0,"returned":2,"blobs_start":0}}],"blobs":["","YQ=="]}')])
-        db.shared_data.session = Session("private")
-        db.connect()
-        self.assertEqual(db.protocol_version, 1)
-        result, blobs = db.query([{"AddBlob": {}}, {"FindBlob": {}}], [b"a"])
-        self.assertEqual(blobs, [b"", b"a"])
-        first, second, query = db.http_session.posts
-        self.assertEqual(first[1]["data"].array, b"[]")
-        self.assertEqual(second[1]["files"][0][1][1], b"[]")
-        for probe in (first, second):
-            self.assertNotIn("Authorization", probe[1]["headers"])
-        self.assertEqual(query[1]["headers"], {
-                         "Authorization": "Bearer private"})
-        self.assertEqual(query[1]["files"][1][1][1], b"a")
-
-    def test_v1_only_explicit_unauthenticated_rejection_can_retry(self):
-        for code, rejected in [("unauthenticated", True), ("forbidden", False), (None, False)]:
-            failure = {"status": -1, "info": "Not Authenticated!"}
-            if code:
-                failure["code"] = code
-            with self.subTest(code=code):
-                result = _protocol_v1._response(failure, [], lambda _: None)
-                self.assertEqual(
-                    Connector._is_session_rejected(result.json), rejected)
-                self.assertEqual(
-                    result.header["outcome"], "rejected" if rejected else "unknown")
-                self.assertEqual(result.json, [])
-                self.assertTrue(result.complete)
-
-    def test_v1_error_arrays_do_not_claim_a_commit_or_allow_replay(self):
-        error = {"status": -1, "info": "rejected", "code": "unauthenticated"}
-        for entries in [[error], [{"FindImage": dict(error)}],
-                        [{"AddBlob": {"status": 0}}, {"FindImage": {"status": 4, "info": "too large"}}]]:
-            with self.subTest(entries=entries):
-                response = _protocol_v1._response(entries, [], lambda _: None)
-                self.assertEqual(response.header["outcome"], "unknown")
-                self.assertFalse(Connector._is_session_rejected(response.json))
-                self.assertNotEqual(response.header["status"], 200)
-                self.assertEqual(len(response.json),
-                                 0 if "status" in entries[0] else len(entries))
 
     def test_native_framing_rejection_retires_the_socket(self):
         for code in ("invalid_request", "unsupported_version"):
@@ -1006,8 +901,6 @@ class QueryTransportTests(unittest.TestCase):
         db.should_authenticate = False
         db.http_session.close()
         db.http_session = FakeHttpSession(responses)
-        db.connected = True
-        db._protocol_version = 4
         self.addCleanup(db.close)
         return db
 
@@ -1119,7 +1012,7 @@ class QueryTransportTests(unittest.TestCase):
             db.query([])
         self.assertEqual(len(db.http_session.posts), 1)
         self.assertEqual(db.query([]), ([], []))
-        self.assertEqual(len(db.http_session.posts), 3)
+        self.assertEqual(len(db.http_session.posts), 2)
 
     def test_http_rejects_trailing_bytes_even_across_read_boundaries(self):
         for blobs in ([], [b'abc'], [b''], [{"status": -1, "info": "failed"}]):

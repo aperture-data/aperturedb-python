@@ -6,8 +6,7 @@ Each native descriptor index has one engine kind.
 from __future__ import annotations
 
 from typing import Iterable, Optional, Union
-from aperturedb.ServerCompatibility import (VECTOR_ENGINES, descriptor_selector, is_legacy,
-                                            vector_index, vector_kind)
+from aperturedb.ServerCompatibility import VECTOR_ENGINES, vector_index, vector_kind
 
 
 def engines_object(engine: Union[str, Iterable[str], None]) -> dict:
@@ -34,10 +33,8 @@ def select_engine(configured) -> Optional[str]:
     return None
 
 
-def knn_options(max_exact_scan=None, filtered_knn=None, *, legacy=False):
+def knn_options(max_exact_scan=None, filtered_knn=None):
     """Serialize explicit per-search options, including zero and false."""
-    if legacy and max_exact_scan is not None:
-        raise ValueError("max_exact_scan requires ApertureDB 1.0")
     return {key: value for key, value in (("max_exact_scan", max_exact_scan),
                                           ("filtered_knn", filtered_knn)) if value is not None}
 
@@ -45,12 +42,11 @@ def knn_options(max_exact_scan=None, filtered_knn=None, *, legacy=False):
 def descriptor_search(client, class_name, engine=None, metric=None, *,
                       max_exact_scan=None, filtered_knn=None):
     """Build a search selector from the class's native vector index."""
-    legacy = is_legacy(client)
-    options = knn_options(max_exact_scan, filtered_knn, legacy=legacy)
+    options = knn_options(max_exact_scan, filtered_knn)
     definition = vector_index(client, class_name, engine, metric)
     selected = VECTOR_ENGINES[definition["kind"]]
     metrics = definition["params"]["metric"]
     if isinstance(metrics, str):
         metrics = [metrics]
-    return {**descriptor_selector(class_name, legacy=legacy), "engine": selected,
+    return {"with_class": class_name, "engine": selected,
             "metric": metric or metrics[0], **options}

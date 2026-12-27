@@ -1,6 +1,6 @@
-from aperturedb.Subscriptable import Subscriptable, _for_client
+from aperturedb.Subscriptable import Subscriptable
 from aperturedb.CommonLibrary import create_connector
-from aperturedb.ServerCompatibility import OBJECT_TYPES, is_legacy
+from aperturedb.ServerCompatibility import OBJECT_TYPES
 from aperturedb.Utils import Utils
 import threading
 import logging
@@ -51,7 +51,7 @@ class Transformer(Subscriptable):
     """
 
     def __init__(self, data: Subscriptable, client=None, **kwargs) -> None:
-        self.data = _for_client(data, client) if client is not None else data
+        self.data = data
 
         # Inspect the first element to get the number of queries and blobs
         x = self.data[0]
@@ -79,19 +79,6 @@ class Transformer(Subscriptable):
         self.ncalls = 0
         self.cumulative_time = 0
 
-    def _for_client(self, client):
-        from copy import copy
-        data = _for_client(self.data, client)
-        if data is self.data and is_legacy(self._client) == is_legacy(client):
-            return self
-        result = copy(self)
-        result.data = data
-        result._client = client
-        result._thread_local = threading.local()
-        if hasattr(result, "_descriptorset_initialized"):
-            result._descriptorset_initialized = False
-        return result
-
     def getitem(self, subscript):
         raise NotImplementedError("Needs to be subclassed")
 
@@ -115,15 +102,13 @@ class Transformer(Subscriptable):
     def get_utils(self):
         return Utils(self.get_client())
 
-    def _media_index_class(self, object_type: str, client) -> str:
+    def _media_index_class(self, object_type: str) -> str:
         """
         The class that indexes for this pipeline's media should use, such as
         "image:Photos" for object_type "Image": the generator's class_name, or
         else the class of the first sampled command. It returns None when
         neither names one.
         """
-        if is_legacy(client):
-            return "_" + object_type
         current, seen = self.data, set()
         while current is not None and id(current) not in seen:
             seen.add(id(current))

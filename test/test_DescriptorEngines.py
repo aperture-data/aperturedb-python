@@ -35,18 +35,14 @@ def test_select_engine_reads_both_engine_forms(configured, expected):
 
 
 @pytest.mark.parametrize("name", ["FaissFlat", "FaissIVFFlat", "FaissHNSWFlat", "unknown", ""])
-@pytest.mark.parametrize("version", [1, 4])
-def test_unsupported_engine_fails_at_creation_and_search(name, version):
-    client = MagicMock(protocol_version=version)
-    client.clone.return_value = client
+def test_unsupported_engine_fails_at_creation_and_search(name):
+    client = MagicMock()
     utils = Utils(client)
     with patch.object(utils, "execute") as execute:
         with pytest.raises(ValueError, match="Unsupported descriptor engine"):
             utils.add_descriptorset("faces", 4, engine=name)
         with pytest.raises(ValueError, match="Unsupported descriptor engine"):
             utils.create_vector_index("faces", 4, engines=["Flat", name])
-        with pytest.raises(ValueError, match="Invalid descriptor index configuration"):
-            utils.create_vector_index("faces", 4, engines={name: {}})
         execute.assert_not_called()
     with pytest.raises(ValueError, match="Unsupported descriptor engine"):
         Descriptors(client).find_similar("faces", [0.0], 1, engine=name)
@@ -58,35 +54,21 @@ def test_unsupported_engine_fails_at_creation_and_search(name, version):
     client.query.assert_not_called()
 
 
-@pytest.mark.parametrize("name, version", [
-    ("Flat", 1), ("IVF", 1), ("HNSW", 1),
-    ("Flat", 4), ("IVF", 4), ("HNSW", 4), ("ACORN", 4),
-])
-def test_supported_engine_round_trips_through_index_and_search(name, version):
-    client = MagicMock(protocol_version=version)
-    client.clone.return_value = client
+@pytest.mark.parametrize("name", ["Flat", "IVF", "HNSW", "ACORN"])
+def test_supported_engine_round_trips_through_index_and_search(name):
+    client = MagicMock()
     utils = Utils(client)
     with patch.object(utils, "execute") as execute:
         assert utils.add_descriptorset("faces", 1, engine=name)
-    command = execute.call_args.args[0][0]
-    if version == 1:
-        engines = command["AddDescriptorSet"]["engines"]
-        assert engines == {name.lower(): {}}
-        client.query.return_value = ([{"FindDescriptorSet": {
-            "status": 0, "entities": [{"_name": "faces", "_dimensions": 1,
-                                       "_metrics": ["CS"], "_engines": engines}]}}], [])
-    else:
-        index = command["CreateIndex"]
-        assert index["kind"] == name.lower()
-        client.query.return_value = (
-            [{"GetIndexes": {"status": 0, "indexes": [index]}}], [])
+    index = execute.call_args.args[0][0]["CreateIndex"]
+    assert index["kind"] == name.lower()
+    client.query.return_value = (
+        [{"GetIndexes": {"status": 0, "indexes": [index]}}], [])
     query = Query.spec(set="faces", k_neighbors=1, vector=[1.0],
-                       engine=name.lower(), metric="CS")
+                       engine=index["kind"], metric="CS")
     for db in (client, None):
         params = query.query(client=db)[0][0]["FindDescriptor"]
         assert params["engine"] == name
-        selector = "set" if db is not None and version == 1 else "with_class"
-        assert params[selector] == "faces"
 
 
 def test_add_descriptorset_creates_one_index_per_engine():

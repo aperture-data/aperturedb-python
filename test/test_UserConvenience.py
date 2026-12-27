@@ -6,20 +6,13 @@ from aperturedb.ConnectorRest import ConnectorRest
 from requests.sessions import Session
 
 
-def reply(data, headers, timeout):
-    """Reply to discovery, authentication and query requests."""
-    commands = json.loads(data.array)
-    if commands:
-        name, = commands[0]
-        result = {"status": 0}
-        if name == "Authenticate":
-            result["token"] = "adbs_x"
-        data = [{name: result}]
-    else:
-        assert "Authorization" not in headers
-        assert timeout is not None
-        data = []
-    metadata = json.dumps(data).encode()
+def reply(data):
+    """Respond to the command actually sent over HTTP."""
+    name, = json.loads(data.array)[0]
+    result = {"status": 0}
+    if name == "Authenticate":
+        result["token"] = "adbs_x"
+    metadata = json.dumps([{name: result}]).encode()
     return SimpleNamespace(
         status_code=200,
         headers={"Content-Type": "application/json",
@@ -54,18 +47,18 @@ class TestUserConvenience():
         reconstructed.close()
         posts = 0
 
-        def mock_post(self, url, headers, data, verify, stream, allow_redirects, timeout):
+        def mock_post(self, url, headers, data, verify, stream, allow_redirects):
             nonlocal posts
             assert stream is True
             assert allow_redirects is False
             assert str(expected_port) in url
-            r = reply(data, headers, timeout)
+            r = reply(data)
             posts += 1
             return r
         monkeypatch.setattr(Session, "post", mock_post)
         client.query("[{\"FindEntity\": {\"_ref\": 1}}]")
-        # Discovery, authentication and the query.
-        assert posts == 3
+        # One authentication and one query.
+        assert posts == 2
         client.close()
 
     def test_ConnectorRest_close_and_recreate_session(self, monkeypatch):
@@ -89,11 +82,11 @@ class TestUserConvenience():
         reconstructed.close()
         posts = 0
 
-        def mock_post(self, url, headers, data, verify, stream, allow_redirects, timeout):
+        def mock_post(self, url, headers, data, verify, stream, allow_redirects):
             nonlocal posts
             assert stream is True
             assert allow_redirects is False
-            r = reply(data, headers, timeout)
+            r = reply(data)
             posts += 1
             return r
 
@@ -102,7 +95,7 @@ class TestUserConvenience():
         try:
             # Query 1: Initialize normally
             client.query("[{\"FindEntity\": {\"_ref\": 1}}]")
-            assert posts == 3  # Discovery, authentication and the query.
+            assert posts == 2  # 1 auth, 1 query
             assert client.http_session is not None
             old_session = client.http_session
 
@@ -112,7 +105,7 @@ class TestUserConvenience():
 
             # Query 2: Should transparently recreate the session
             client.query("[{\"FindEntity\": {\"_ref\": 2}}]")
-            assert posts == 5  # Rediscover the endpoint and reuse the session.
+            assert posts == 3  # The query reuses the valid session.
             assert client.http_session is not None
             assert client.http_session is not old_session
         finally:
