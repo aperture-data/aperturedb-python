@@ -3,9 +3,11 @@
 import json
 import math
 import struct
+import sys
+from collections.abc import Mapping
 
 from aperturedb.QueryError import IncompleteBlobError
-from aperturedb.types import BlobError, IncompleteBlob, QueryResults
+from aperturedb.types import BlobError, IncompleteBlob, PartialUpload, QueryResults, UploadError
 
 PROTOCOL_VERSION = 4
 PREFIX = struct.Struct("!III")
@@ -19,18 +21,48 @@ MAX_BLOBS = (1 << 24) - 1
 CHUNK_SIZE = 64 * 1024
 
 
+def blob_bytes(blob):
+    if isinstance(blob, Mapping):
+        raise TypeError("Use UploadError or PartialUpload for a failed upload")
+    if isinstance(blob, (UploadError, PartialUpload)):
+        raise ValueError("Failed and partial uploads require protocol v4")
+    return bytes(blob)
+
+
+def _upload_record(blob):
+    """Return the signed wire length and the bytes actually available."""
+    if isinstance(blob, UploadError):
+        if len(blob.info) > MAX_BLOB_ERROR:
+            raise ValueError("Upload error exceeds the JSON byte limit")
+        data = json.dumps({"status": -1, "info": blob.info}, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+        if len(data) > MAX_BLOB_ERROR:
+            raise ValueError("Upload error exceeds the JSON byte limit")
+        return -len(data), data
+    if isinstance(blob, PartialUpload):
+        return blob.size, blob.data
+    data = blob_bytes(blob)
+    return len(data), data
+
+
 class RequestBody:
-    """Sized iterable so HTTP can send Content-Length without copying the blobs."""
+    """Preflight each record before sending the header or HTTP Content-Length."""
 
     def __init__(self, query, blobs, limit):
         self.array = query.encode("utf-8")
-        self.blobs = blobs
-        self.size = len(self.array) + sum(BLOB_OVERHEAD + len(b)
-                                          for b in blobs)
-        if (not 2 <= len(self.array) <= 0xffffffff or len(blobs) > MAX_BLOBS or
-                self.size > limit):
+        self.size = len(self.array)
+        self.records = []
+        limit = min(limit, sys.maxsize)
+        if not 2 <= self.size <= min(limit, 0xffffffff):
             raise ValueError(
                 "Invalid query size or configured message size limit exceeded")
+        for blob in blobs:
+            length, data = _upload_record(blob)
+            self.size += BLOB_OVERHEAD + abs(length)
+            if len(self.records) >= MAX_BLOBS or self.size > limit:
+                raise ValueError(
+                    "Blob count or configured message size limit exceeded")
+            self.records.append((length, data))
 
     def __len__(self):
         return self.size
@@ -40,12 +72,16 @@ class RequestBody:
         yield from self.blob_records()
 
     def blob_records(self):
-        for blob in self.blobs:
-            size = len(blob)
-            yield BLOB_SIZE.pack(size)
-            if blob:
-                yield blob
-            yield BLOB_TRAILER.pack(size)
+        for length, data in self.records:
+            yield BLOB_SIZE.pack(length)
+            if data:
+                yield data
+            padding = abs(length) - len(data)
+            while padding:
+                chunk = min(padding, CHUNK_SIZE)
+                yield bytes(chunk)
+                padding -= chunk
+            yield BLOB_TRAILER.pack(len(data))
 
 
 class ProtocolError(ConnectionError):

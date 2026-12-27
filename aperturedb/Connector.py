@@ -26,6 +26,7 @@
 #
 from __future__ import annotations
 from typing import Optional, Any, Iterator
+from collections.abc import Mapping
 import sys
 import os
 import socket
@@ -45,10 +46,10 @@ from contextlib import contextmanager
 from aperturedb import _protocol_v1
 from aperturedb._query_wire import (
     BufferedInput, ProtocolError, QueryResponse, PROTOCOL_VERSION, PREFIX, MAX_HEADER,
-    RequestBody, native_response)
+    RequestBody, blob_bytes, native_response)
 from aperturedb.Configuration import Configuration, PERSONAL_TOKEN_PREFIX
 from aperturedb.LoggingUtils import censor_tokens
-from aperturedb.types import OutputBlobs, QueryResults
+from aperturedb.types import InputBlobs, OutputBlobs, QueryResults
 from aperturedb.QueryError import IncompleteBlobError, QueryError, QueryInput, command_result, is_error_status
 
 logger = logging.getLogger(__name__)
@@ -520,7 +521,7 @@ class Connector(object):
         if len(header) > MAX_HEADER:
             raise ValueError("Query header exceeds its size limit")
         body = RequestBody(query_str, blobs, limit - PREFIX.size - len(header))
-        prefix = PREFIX.pack(len(header), len(body.array), len(blobs))
+        prefix = PREFIX.pack(len(header), len(body.array), len(body.records))
         self.conn.sendall(prefix + header + body.array)
         for piece in body.blob_records():
             self.conn.sendall(piece)
@@ -552,8 +553,11 @@ class Connector(object):
             self._ensure_connection("Initial connection from query")
             query_str = query if isinstance(
                 query, str) else json.dumps(query, default=str)
-            blobs = [] if blob_array is None else [
-                bytes(blob) for blob in blob_array]
+            if isinstance(blob_array, Mapping):
+                raise TypeError("Provide an ordered sequence of input blobs")
+            blobs = () if blob_array is None else blob_array
+            if self._protocol_version == _protocol_v1.VERSION:
+                blobs = [blob_bytes(blob) for blob in blobs]
             try:
                 response = self._start_query_response(
                     query_str, blobs, release)
@@ -601,12 +605,13 @@ class Connector(object):
             return response.json, output
 
     @contextmanager
-    def query_stream(self, q, blobs=None) -> Iterator[QueryResponse]:
+    def query_stream(self, q, blobs: Optional[InputBlobs] = None) -> Iterator[QueryResponse]:
         """Execute a query with JSON metadata and lazy ordered output blobs.
 
         Args:
             q (list | str): Command array or its JSON representation.
-            blobs (list[bytes], optional): Ordered input blobs.
+            blobs (InputBlobs, optional): Ordered input bytes. Protocol v4 also
+                accepts UploadError and PartialUpload from aperturedb.types.
 
         Yields:
             QueryResponse: Metadata and ordered ``ResponseBlob`` objects or error dicts.
@@ -672,7 +677,7 @@ class Connector(object):
                 self.last_query_time = time.time() - started
                 self.last_query_timestamp = datetime.now()
 
-    def query(self, q, blobs=None) -> tuple[QueryResults, OutputBlobs]:
+    def query(self, q, blobs: Optional[InputBlobs] = None) -> tuple[QueryResults, OutputBlobs]:
         """
         Execute a query, authenticating or renewing the shared session as needed.
 
@@ -685,7 +690,8 @@ class Connector(object):
 
         Args:
             q (json): native query to be sent
-            blobs (list, optional): Blobs if needed with the query. Defaults to [].
+            blobs (InputBlobs, optional): Ordered input bytes. Protocol v4 also
+                accepts UploadError and PartialUpload from aperturedb.types.
 
         Raises:
             ConnectionError: Fatal error, connection to server lost

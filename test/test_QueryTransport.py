@@ -17,6 +17,7 @@ from aperturedb import _protocol_v1
 from aperturedb.Connector import Connector, Session
 from aperturedb.ConnectorRest import ConnectorRest
 from aperturedb.QueryError import IncompleteBlobError
+from aperturedb.types import UploadError, PartialUpload
 from aperturedb._query_wire import (
     BufferedInput, CHUNK_SIZE, ProtocolError, http_response,
     native_response)
@@ -432,6 +433,89 @@ class QueryTransportTests(unittest.TestCase):
                             if not isinstance(blob, dict):
                                 blob.read()
 
+    def test_explicit_uploads_use_signed_lengths_and_exact_byte_counts(self):
+        uploads = [bytearray(b'a'), UploadError("Échec 😃"),
+                   PartialUpload(b'p', 4), PartialUpload(b'', 2), memoryview(b'')]
+        error = '{"status":-1,"info":"Échec 😃"}'.encode()
+        expected = (b'[]' + struct.pack('!q1sQ', 1, b'a', 1)
+                    + struct.pack('!q', -len(error)) + error +
+                    struct.pack('!Q', len(error))
+                    + struct.pack('!q4sQ', 4, b'p', 1) +
+                    struct.pack('!q2sQ', 2, b'', 0)
+                    + struct.pack('!qQ', 0, 0))
+        header = b'{"version":4}'
+        frame = struct.pack('!III', len(header), 2,
+                            len(uploads)) + header + expected
+        for stream in (True, False):
+            native_db = self.connector(native([]))
+            rest_db = self.rest([FakeHttpResponse([])])
+            for db in (native_db, rest_db):
+                if stream:
+                    with db.query_stream([], uploads) as reply:
+                        self.assertTrue(reply.complete)
+                else:
+                    self.assertEqual(db.query([], uploads), ([], []))
+            self.assertEqual(b''.join(native_db.conn.sent), frame)
+            url, options = rest_db.http_session.posts[0]
+            request = requests.Request("POST", url, data=options["data"],
+                                       headers=options["headers"]).prepare()
+            self.assertEqual(
+                request.headers["Content-Length"], str(len(expected)))
+            self.assertEqual(
+                request.headers["ApertureDB-Blob-Count"], str(len(uploads)))
+            self.assertEqual(b''.join(request.body), expected)
+
+    def test_partial_upload_padding_is_bounded_and_charged_in_full(self):
+        size = 3 * CHUNK_SIZE + 29
+        upload = PartialUpload(b'first', size)
+        expected_size = 2 + 16 + size
+        db = self.rest([FakeHttpResponse([])])
+        with patch.object(db, '_message_limit', return_value=expected_size):
+            db.query([], [upload])
+        body = db.http_session.posts[0][1]["data"]
+        self.assertEqual(len(body), expected_size)
+        array, length, data, *padding, count = body
+        self.assertEqual((array, length, data, count),
+                         (b'[]', struct.pack('!q', size), b'first', struct.pack('!Q', 5)))
+        self.assertTrue(all(0 < len(piece) <= CHUNK_SIZE for piece in padding))
+        self.assertEqual(b''.join(padding), bytes(size - 5))
+        for db in (self.rest([]), self.connector(b'')):
+            sent = db.http_session.posts if isinstance(
+                db, ConnectorRest) else db.conn.sent
+            overhead = 0 if isinstance(
+                db, ConnectorRest) else 12 + len(b'{"version":4}')
+            with patch.object(db, '_message_limit', return_value=expected_size + overhead - 1):
+                with self.assertRaisesRegex(ValueError, "size limit"):
+                    db.query([], [upload])
+            self.assertFalse(sent)
+
+    def test_invalid_uploads_fail_before_writing(self):
+        for data, size in ((b'', 0), (b'', -1), (b'abc', 3), (b'abc', 2),
+                           (b'', 1 << 63), (b'', True), (b'', 3.5), ({}, 1)):
+            with self.subTest(data=data, size=size), self.assertRaises((ValueError, TypeError)):
+                PartialUpload(data, size)
+        for info in ('', None, b'error'):
+            with self.assertRaises(ValueError):
+                UploadError(info)
+        capacity = 4096 - len(b'{"status":-1,"info":""}')
+        exact = 'é' * (capacity // 2) + 'a' * (capacity % 2)
+        db = self.rest([FakeHttpResponse([])])
+        db.query([], [UploadError(exact)])
+        self.assertEqual(
+            len(db.http_session.posts[0][1]["data"]), 2 + 16 + 4096)
+        invalid = (
+            {}, [{}], [{0: 1}], [{"status": -1, "info": "failed"}],
+            [b'ok', UploadError(exact + 'x')], [UploadError('\ud800')],
+            [UploadError('a' * 4097)], [PartialUpload(b'', (1 << 63) - 1)],
+        )
+        for uploads in invalid:
+            for db in (self.rest([]), self.connector(b'')):
+                sent = db.http_session.posts if isinstance(
+                    db, ConnectorRest) else db.conn.sent
+                with self.assertRaises((ValueError, TypeError)):
+                    db.query([], uploads)
+                self.assertFalse(sent)
+
     def test_upload_limit_includes_every_length_and_trailer(self):
         blobs = [b'a' * 64, b'', b'xyz']
         body_size = len(record_body(b'[]', blobs))
@@ -530,6 +614,38 @@ class QueryTransportTests(unittest.TestCase):
                 self.assertEqual(
                     b''.join(connection.sent).count(b'AddEntity'), 1)
                 self.assertTrue(connection.closed)
+
+    def test_lost_backend_response_keeps_connection_without_replaying_write(self):
+        header = {"version": 4, "status": 502, "outcome": "unknown",
+                  "code": "backend_response_lost"}
+        commands = [{"AddBlob": {"class": "NoReplay"}}]
+        for stream in (False, True):
+            lost = FakeHttpResponse([], status=502)
+            lost.headers.update({"ApertureDB-Outcome": "unknown",
+                                 "ApertureDB-Code": header["code"]})
+            http = self.rest([lost, FakeHttpResponse([])])
+            tcp = self.connector(native([], header=header) + native([]))
+            connection = tcp.conn
+            for db in (http, tcp):
+                with self.subTest(stream=stream, connector=type(db)):
+                    db.should_authenticate = True
+                    db.shared_data.session = Session(
+                        'token', 3600, time.time())
+                    if stream:
+                        with db.query_stream(commands, [b'write']) as reply:
+                            self.assertEqual(reply.header, header)
+                            self.assertEqual(reply.json, [])
+                            self.assertTrue(reply.complete)
+                    else:
+                        results, blobs = db.query(commands, [b'write'])
+                        self.assertEqual(results.header, header)
+                        self.assertEqual((results, blobs), ([], []))
+                        self.assertFalse(db.last_query_ok())
+                    self.assertTrue(db.connected)
+                    self.assertEqual(db.query([]), ([], []))
+            self.assertEqual(len(http.http_session.posts), 2)
+            self.assertIs(tcp.conn, connection)
+            self.assertEqual(b''.join(connection.sent).count(b'AddBlob'), 1)
 
     def test_session_rejection_with_blobs_cannot_replay_write(self):
         rejection = {"version": 4, "status": 401,
@@ -663,6 +779,16 @@ class QueryTransportTests(unittest.TestCase):
             self.assertNotIn("Authorization", request[1]["headers"])
             self.assertEqual(request[1]["data"].array, b"[]")
             self.assertTrue(response.closed)
+
+    def test_v1_rejects_explicit_uploads_before_sending(self):
+        for blob in (UploadError("failed"), PartialUpload(b'x', 5)):
+            for db in (self.rest([]), self.connector(b'')):
+                db._protocol_version = 1
+                sent = db.http_session.posts if isinstance(
+                    db, ConnectorRest) else db.conn.sent
+                with self.assertRaisesRegex(ValueError, "require protocol v4"):
+                    db.query([], [b'ok', blob])
+                self.assertFalse(sent)
 
     def test_http_v1_probe_and_upload(self):
         rejected = FakeHttpResponse(b"", status=400)

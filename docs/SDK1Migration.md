@@ -58,8 +58,8 @@ The padded bytes are discarded.
 Protocol v4 uses the same blob records for requests and responses over
 native TCP and HTTP. Each record starts with a signed 64-bit byte length,
 followed by the payload and an unsigned 64-bit count of successful bytes.
-Both integers use big-endian byte order. The Python SDK sends complete
-uploads, so both numbers equal the payload size. An empty file still takes
+Both integers use big-endian byte order. For a complete upload, both
+numbers equal the payload size. An empty file still takes
 16 bytes on the wire, with both fields set to zero.
 
 A negative length gives the size of a UTF-8 JSON error object, up to 4,096
@@ -70,17 +70,6 @@ the signed length. A zero or mismatched trailer invalidates the message.
 If a sender encounters an error after announcing a positive length, it must
 fill the rest of the declared payload and report the valid prefix length in
 the trailer. Receivers ignore bytes after that prefix.
-
-For a correctly framed upload error or incomplete upload, a command that
-needs unavailable data gets `status` set to `-1`, an `info` message and the
-zero-based `blob_index`. The same applies to commands that need its result.
-Independent commands still run. The query can return status `200` and
-outcome `applied`. Check command results before retrying any writes.
-
-An add with `if_not_found` can reuse an existing match without the upload.
-For a partial video, `AddVideo` can use the valid prefix when an explicit
-`frames` or `interval` operation selects only frames the server can decode
-and verify from that prefix.
 
 HTTP queries and replies use `application/json`. Read
 `ApertureDB-Array-Size` bytes of UTF-8 JSON followed by exactly
@@ -100,6 +89,69 @@ If a float overflows, the SDK raises `ProtocolError` (a subclass of `ConnectionE
 discards the entire response and reconnects on the next query. It does not
 replay the failed query. A write may already have committed.
 
+## Failed and partial uploads
+
+On v4, `query()` and `query_stream()` accept the following inputs in the
+same ordered list. Keep every command's input in its original position.
+
+- Pass bytes for a complete file, including `b""` for an empty file.
+- Pass `UploadError(info)` when the source failed before providing data.
+  The message must be a nonempty string. Its JSON error object must fit
+  in 4,096 UTF-8 bytes, including escaping and field names.
+- Pass `PartialUpload(data, size)` when you have only a prefix. Supply
+  just the valid bytes in `data` and the original total byte count in
+  `size`. A prefix can be empty. Its length must be less than `size`,
+  which must be a positive signed 64-bit integer. The SDK sends the
+  remaining zeros in bounded chunks. The full declared size counts
+  toward the message limit and HTTP `Content-Length`.
+
+Use these types from `aperturedb.types`. The SDK rejects dictionaries
+as uploads, including error objects from an earlier response.
+
+On ApertureDB 0.20.0, either type raises `ValueError` before the SDK sends
+the command array.
+
+For a correctly framed upload error or incomplete upload, a command that
+needs unavailable data gets `status` set to `-1`, an `info` message and the
+zero-based `blob_index`. The same applies to commands that need its result.
+Independent commands still run. The query can return status `200` and
+outcome `applied`. Check command results before retrying any writes.
+
+An add with `if_not_found` can reuse an existing match without the upload.
+For a partial video, `AddVideo` can use the valid prefix when an explicit
+`frames` or `interval` operation selects only frames the server can decode
+and verify from that prefix.
+
+For example, a source may be unavailable for a file already stored.
+A matching `if_not_found` condition returns status 2. Without a match,
+the second command returns status −1 because it needs the missing file.
+
+```python
+from aperturedb.types import UploadError
+
+commands = [
+    {"AddBlob": {"class": "Reports", "properties": {"key": "daily"}}},
+    {"AddBlob": {"class": "Reports", "if_not_found": ["$key", "==", "daily"]}},
+]
+results, _ = client.query(commands, [b"report", UploadError("Source unavailable")])
+print(results.header, results[1]["AddBlob"])
+```
+
+If a video read stops early, request only the frames you need. Here
+`prefix` contains the available bytes and `file_size` is the intended total.
+The selection needs frames 1, 3 and 5. Inspect the command result to see
+whether the server could verify all three.
+
+```python
+from aperturedb.Operations import Operations
+from aperturedb.types import PartialUpload
+
+selection = Operations().interval(1, 7, 2).get_operations_arr()
+commands = [{"AddVideo": {"class": "Samples", "operations": selection}}]
+with client.query_stream(commands, [PartialUpload(prefix, file_size)]) as reply:
+    print(reply.header, reply.json)
+```
+
 ## Locate a failed command
 
 The returned `QueryResults` is a list with a `header` attribute. Read
@@ -118,6 +170,11 @@ failed. Use `outcome` to decide what to do about writes.
 | `rejected` | No changes were made. Correct the request or restore access before retrying. |
 | `rolled_back` | Changes were undone. Earlier results and output blobs remain useful for diagnosis. |
 | `unknown` | The server could not confirm whether changes were saved. Check the affected records before resubmitting. |
+
+A complete v4 response with status `502`, outcome `unknown` and code
+`backend_response_lost` means the gateway lost the database response.
+The SDK returns that result and keeps the connection available for the
+next query. It does not replay the write.
 
 When the server identifies a command, the result array matches the original
 order. Every slot names its command. A `null` value means no result is

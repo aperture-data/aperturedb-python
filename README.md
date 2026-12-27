@@ -27,6 +27,11 @@ catch `IncompleteBlobError` for that file and continue to the next one.
 If a write returns `write_unconfirmed` or the connection drops, check what
 was saved before retrying.
 
+For a failed input on v4, use `UploadError(info)` or
+`PartialUpload(data, size)` from `aperturedb.types` in its original blob slot.
+Both query methods accept these values. See [failed and partial uploads](docs/SDK1Migration.md#failed-and-partial-uploads)
+for conditional adds and selecting frames from a partial video.
+
 [Query error handling](docs/SDK1Migration.md#locate-a-failed-command) explains
 how to interpret an error code, locate a failed command by zero-based
 index, and opt in to retrying independent inputs after a confirmed rejection.

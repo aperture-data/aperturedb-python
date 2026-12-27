@@ -1,6 +1,7 @@
 """Public command, result and blob types."""
 
-from typing import List, Dict, Any, Literal, TypedDict
+from dataclasses import dataclass
+from typing import List, Dict, Any, Literal, Sequence, TypedDict
 
 Command = Dict[str, Any]
 Blob = bytes
@@ -11,6 +12,36 @@ CommandResponses = List[Dict]
 Image = bytes
 Video = bytes
 Descriptor = bytes
+
+
+@dataclass(frozen=True, slots=True)
+class UploadError:
+    """An input slot whose contents could not be read. Requires protocol v4."""
+
+    info: str
+
+    def __post_init__(self):
+        if not isinstance(self.info, str) or not self.info:
+            raise ValueError("UploadError requires a nonempty message")
+
+
+@dataclass(frozen=True, slots=True)
+class PartialUpload:
+    """A valid byte prefix and the intended total upload size. Requires v4."""
+
+    data: bytes
+    size: int
+
+    def __post_init__(self):
+        if not isinstance(self.data, bytes):
+            raise TypeError("PartialUpload data must be bytes")
+        if type(self.size) is not int or not len(self.data) < self.size < (1 << 63):
+            raise ValueError(
+                "PartialUpload size must exceed the prefix length and fit a signed 64-bit integer")
+
+
+InputBlob = Blob | bytearray | memoryview | UploadError | PartialUpload
+InputBlobs = Sequence[InputBlob]
 
 
 class BlobError(TypedDict):

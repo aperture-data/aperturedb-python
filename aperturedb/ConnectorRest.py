@@ -106,7 +106,7 @@ class ConnectorRest(Connector):
             headers.update({"Content-Type": "application/json",
                             "ApertureDB-Version": str(PROTOCOL_VERSION),
                             "ApertureDB-Array-Size": str(len(body.array)),
-                            "ApertureDB-Blob-Count": str(len(blobs))})
+                            "ApertureDB-Blob-Count": str(len(body.records))})
             payload = {"data": body}
         return self.http_session.post(
             self.url, headers=headers, **payload, stream=True,

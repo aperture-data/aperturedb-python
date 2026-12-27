@@ -7,6 +7,7 @@ import pytest
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.ParallelLoader import ParallelLoader
 from aperturedb.QueryError import QueryError
+from aperturedb.types import PartialUpload, UploadError
 from aperturedb.TensorFlowDataset import ApertureDBTensorFlowDataset
 from run_compatibility import read_endpoints, wait_for_endpoint
 from test_HelperCompatibility import endpoint_client
@@ -67,6 +68,19 @@ def test_unattributed_batch_failure_is_not_retried(client):
         assert len(loader.get_times()) == 1 and not rows.results
         count = [{"FindEntity": {"with_class": name, "results": {"count": True}}}]
         assert client.query(count)[0][0]["FindEntity"]["count"] == 0
+
+
+def test_v4_upload_types_are_rejected_before_sending(client):
+    key = uuid4().hex
+    command = [{"AddBlob": {"properties": {"sdk_run": key}}}]
+    with pytest.raises(ValueError, match="require protocol v4"):
+        client.query(command, [UploadError("unavailable")])
+    with pytest.raises(ValueError, match="require protocol v4"):
+        with client.query_stream(command, [PartialUpload(b"first", 10)]):
+            pytest.fail("Partial upload sent over protocol v1")
+    results, _ = client.query([{"FindBlob": {
+        "constraints": {"sdk_run": ["==", key]}, "results": {"count": True}}}])
+    assert results[0]["FindBlob"]["count"] == 0
 
 
 def test_binary_round_trip_and_paging(client):

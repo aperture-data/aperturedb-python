@@ -12,11 +12,15 @@ case inserts uniquely identified blobs and deliberately abandons a read.
 
 import json
 import os
+import tempfile
 import unittest
 import uuid
+from pathlib import Path
 
 from aperturedb.Connector import Connector
 from aperturedb.ConnectorRest import ConnectorRest
+from aperturedb.Operations import Operations
+from aperturedb.types import PartialUpload, UploadError
 
 
 class ProtocolCompatibilityTests(unittest.TestCase):
@@ -41,6 +45,8 @@ class ProtocolCompatibilityTests(unittest.TestCase):
         try:
             self.exercise_failures(client)
             self.exercise_mixed_upload(client)
+            self.exercise_failed_uploads(client)
+            self.exercise_partial_video(client)
             for payload in (b'raw\x00\r\n\xff' * (16 * 1024), b''):
                 identifier = uuid.uuid4().hex
                 add = {'class': 'TransportCompatibility' + identifier,
@@ -85,6 +91,79 @@ class ProtocolCompatibilityTests(unittest.TestCase):
         finally:
             result, _ = client.query([{'DeleteBlob': {'with_class': name}}])
             self.assert_success(result)
+
+    def exercise_failed_uploads(self, client):
+        name = "UploadStatus" + uuid.uuid4().hex
+        commands = [
+            {"AddBlob": {"class": name, "properties": {"slot": 0}}},
+            {"AddBlob": {"class": name, "if_not_found": ["$slot", "==", 0]}},
+            {"AddBlob": {"class": name, "if_not_found": ["$slot", "==", 1]}},
+            {"AddBlob": {"class": name}},
+            {"AddBlob": {"class": name, "properties": {"slot": 4}}},
+        ]
+        failure = UploadError("Source unavailable 😃")
+        try:
+            results, blobs = client.query(commands, [
+                b"first", failure, failure, PartialUpload(b"prefix", 200000), b""])
+            self.assertEqual(results.header, {
+                "version": 4, "status": 200, "outcome": "applied"})
+            self.assertEqual(blobs, [])
+            self.assertFalse(client.last_query_ok())
+            self.assertEqual([row["AddBlob"]["status"]
+                              for row in results], [0, 2, -1, -1, 0])
+            for index in (2, 3):
+                self.assertEqual(
+                    results[index]["AddBlob"]["blob_index"], index)
+                self.assertTrue(results[index]["AddBlob"]["info"])
+            results, blobs = client.query([{"FindBlob": {
+                "with_class": name, "sort": "slot", "blobs": True}}])
+            self.assert_success(results)
+            self.assertEqual(blobs, [b"first", b""])
+        finally:
+            results, _ = client.query([{"DeleteBlob": {"with_class": name}}])
+            self.assert_success(results)
+
+    def exercise_partial_video(self, client):
+        import cv2
+        import numpy as np
+
+        # Independent JPEG frames keep the beginning decodable without the tail.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.avi"
+            writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"),
+                                     12, (64, 48))
+            self.assertTrue(writer.isOpened())
+            try:
+                rng = np.random.default_rng(42)
+                for _ in range(32):
+                    writer.write(rng.integers(0, 256, (48, 64, 3), np.uint8))
+            finally:
+                writer.release()
+            video = path.read_bytes()
+        upload = PartialUpload(video[:len(video) // 2], len(video))
+        name = "PartialVideo" + uuid.uuid4().hex
+        early = Operations().interval(1, 7, 2).get_operations_arr()
+        late = Operations().frames([1, 31]).get_operations_arr()
+        commands = [
+            {"AddVideo": {"class": name, "operations": late}},
+            {"AddVideo": {"class": name}},
+            {"AddVideo": {"class": name, "operations": early}},
+        ]
+        try:
+            with client.query_stream(commands, [upload] * 3) as reply:
+                self.assertEqual(reply.header, {
+                    "version": 4, "status": 200, "outcome": "applied"})
+                self.assertEqual([row["AddVideo"]["status"]
+                                  for row in reply.json], [-1, -1, 0], reply.json)
+                self.assertEqual(list(reply.blobs), [])
+            results, _ = client.query([{"FindVideo": {
+                "with_class": name, "results": {"list": ["_frame_count"]}}}])
+            self.assert_success(results)
+            video, = results[0]["FindVideo"]["entities"]
+            self.assertEqual(video["_frame_count"], 3)
+        finally:
+            results, _ = client.query([{"DeleteVideo": {"with_class": name}}])
+            self.assert_success(results)
 
     def exercise_failures(self, client):
         name = "TransportRollback" + uuid.uuid4().hex
