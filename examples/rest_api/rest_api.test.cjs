@@ -17,7 +17,7 @@ function body(blobs = [], json = array, counts = []) {
         const size = Buffer.alloc(8);
         const tail = Buffer.alloc(8);
         size.writeBigInt64BE(BigInt(binary ? data.length : -data.length));
-        tail.writeBigUInt64BE(BigInt(counts[index] ?? (binary ? data.length : 0)));
+        tail.writeBigUInt64BE(BigInt(counts[index] ?? data.length));
         parts.push(size, data, tail);
     }
     return Buffer.concat(parts);
@@ -31,7 +31,7 @@ test('raw binary data, embedded control bytes, and empty blobs', () => {
 test('keeps failed and partial blob positions and validates successful byte counts', () => {
     const error = { status: -1, info: 'Échec' };
     const last = Buffer.from('last');
-    const bytes = body([error, Buffer.from('a\0'), last], array, [0, 1, 4]);
+    const bytes = body([error, Buffer.from('a\0'), last], array, [Buffer.byteLength(JSON.stringify(error)), 1, 4]);
     const reply = decodeReply(bytes, headers(3), 200);
     assert.deepEqual(reply.blobs, [error, { status: -1, info: 'Incomplete blob', successful_bytes: 1, size: 2 }, last]);
     assert.throws(() => decodeReply(body([{}]), headers(1), 200), /Invalid blob error/);
@@ -56,7 +56,10 @@ test('validates the version, byte sizes, blob count and record framing', () => {
         assert.throws(() => decodeReply(malformed, headers(1), 200));
     }
     const error = { status: -1, info: 'failed' };
-    assert.throws(() => decodeReply(body([error], array, [1]), headers(1), 200), /Invalid blob error/);
+    const length = Buffer.byteLength(JSON.stringify(error));
+    for (const count of [0, length - 1, length + 1]) {
+        assert.throws(() => decodeReply(body([error], array, [count]), headers(1), 200), /Invalid blob error/);
+    }
     assert.throws(() => decodeReply(data.subarray(0, -1), headers(1), 200));
 });
 test('retains named rollback results and reports the failed position', () => {
@@ -86,7 +89,8 @@ test('validates all positions before reporting an error and handles command zero
     }
 });
 test('posts exact UTF-8 bytes and preserves an HTTP failure without replaying', async t => {
-    const query = [{ AddBlob: { class: 'Piñata' } }];
+    const uploads = [Buffer.from('a'), Buffer.alloc(0), Buffer.from([0, 255])];
+    const query = uploads.map(() => ({ AddBlob: { class: 'Piñata' } }));
     const h = headers();
     h.set('ApertureDB-Array-Size', '2');
     h.set('ApertureDB-Code', 'write_unconfirmed');
@@ -94,14 +98,14 @@ test('posts exact UTF-8 bytes and preserves an HTTP failure without replaying', 
     const fetch = t.mock.method(globalThis, 'fetch', async (_, options) => {
         assert.equal(options.headers['ApertureDB-Version'], '4');
         assert.equal(options.headers['ApertureDB-Array-Size'], String(Buffer.byteLength(JSON.stringify(query))));
-        assert.equal(options.headers['ApertureDB-Blob-Count'], '1');
+        assert.equal(options.headers['ApertureDB-Blob-Count'], String(uploads.length));
         assert.equal(options.headers['Content-Type'], 'application/json');
         assert.equal(options.headers.Authorization, 'Bearer token');
         const data = Buffer.from(await options.body.arrayBuffer());
-        assert.deepEqual(data, Buffer.concat([Buffer.from(JSON.stringify(query)), Buffer.from([0, 0, 0, 0, 0, 0, 0, 1, 97])]));
+        assert.deepEqual(data, body(uploads, JSON.stringify(query)));
         return new Response(body([], '[]'), { status: 500, headers: h });
     });
-    const reply = await postQuery('/api/', query, [Buffer.from('a')], 'token');
+    const reply = await postQuery('/api/', query, uploads, 'token');
     assert.throws(() => checkReply(query, reply), { code: 'write_unconfirmed', outcome: 'unknown', query_status: 500 });
     assert.equal(fetch.mock.callCount(), 1);
 });

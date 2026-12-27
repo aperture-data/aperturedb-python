@@ -40,6 +40,7 @@ class ProtocolCompatibilityTests(unittest.TestCase):
             verify_hostname=endpoint.get('verify_hostname', False))
         try:
             self.exercise_failures(client)
+            self.exercise_mixed_upload(client)
             for payload in (b'raw\x00\r\n\xff' * (16 * 1024), b''):
                 identifier = uuid.uuid4().hex
                 add = {'class': 'TransportCompatibility' + identifier,
@@ -67,6 +68,23 @@ class ProtocolCompatibilityTests(unittest.TestCase):
                 self.assertEqual(client.response_header["version"], 4)
         finally:
             client.close()
+
+    def exercise_mixed_upload(self, client):
+        name = 'TransportOrder' + uuid.uuid4().hex
+        uploads = [b'first\x00', b'', b'last\xff']
+        commands = []
+        for slot in range(len(uploads)):
+            commands.append(
+                {'AddBlob': {'class': name, 'properties': {'slot': slot}}})
+            commands.append({'FindBlob': {'with_class': name, 'blobs': True,
+                                          'constraints': ['$slot', '==', slot]}})
+        try:
+            result, blobs = client.query(commands, uploads)
+            self.assert_success(result)
+            self.assertEqual(blobs, uploads)
+        finally:
+            result, _ = client.query([{'DeleteBlob': {'with_class': name}}])
+            self.assert_success(result)
 
     def exercise_failures(self, client):
         name = "TransportRollback" + uuid.uuid4().hex

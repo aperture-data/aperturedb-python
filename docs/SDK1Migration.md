@@ -55,18 +55,39 @@ the end of the file and returns a dict such as
 `{"status": -1, "info": "Incomplete blob", "successful_bytes": 48, "size": 100}`.
 The padded bytes are discarded.
 
-Both transports use signed 64-bit response lengths. The absolute value of
-a negative length gives the byte length of a UTF-8 JSON error object,
-up to 4,096 bytes. Every output slot ends with an unsigned 64-bit count of
-successful bytes, zero for an error or an empty file. Both fields use
-big-endian byte order.
+Protocol v4 uses the same blob records for requests and responses over
+native TCP and HTTP. Each record starts with a signed 64-bit byte length,
+followed by the payload and an unsigned 64-bit count of successful bytes.
+Both integers use big-endian byte order. The Python SDK sends complete
+uploads, so both numbers equal the payload size. An empty file still takes
+16 bytes on the wire, with both fields set to zero.
+
+A negative length gives the size of a UTF-8 JSON error object, up to 4,096
+bytes. It must contain exactly `status` set to `-1` and a nonempty `info`
+string. The trailer must equal the JSON byte length, the absolute value of
+the signed length. A zero or mismatched trailer invalidates the message.
+
+If a sender encounters an error after announcing a positive length, it must
+fill the rest of the declared payload and report the valid prefix length in
+the trailer. Receivers ignore bytes after that prefix.
+
+For a correctly framed upload error or incomplete upload, a command that
+needs unavailable data gets `status` set to `-1`, an `info` message and the
+zero-based `blob_index`. The same applies to commands that need its result.
+Independent commands still run. The query can return status `200` and
+outcome `applied`. Check command results before retrying any writes.
+
+An add with `if_not_found` can reuse an existing match without the upload.
+For a partial video, `AddVideo` can use the valid prefix when an explicit
+`frames` or `interval` operation selects only frames the server can decode
+and verify from that prefix.
 
 HTTP queries and replies use `application/json`. Read
 `ApertureDB-Array-Size` bytes of UTF-8 JSON followed by exactly
 `ApertureDB-Blob-Count` binary records. Both headers are required even
 with zero blobs. Only a zero-blob body can be parsed in full as JSON.
-Each input record is an unsigned 64-bit big-endian size followed by raw
-bytes. Clients must send `Content-Length` for the entire POST body.
+Clients must send `Content-Length` for the entire POST body, including
+both 8-byte fields for every blob.
 Responses can stream without a total length. Check HTTP completion after
 the last record before treating the response as complete.
 

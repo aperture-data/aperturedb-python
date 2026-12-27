@@ -9,10 +9,9 @@ from aperturedb.types import BlobError, IncompleteBlob, QueryResults
 
 PROTOCOL_VERSION = 4
 PREFIX = struct.Struct("!III")
-INPUT_SIZE = struct.Struct("!Q")
 BLOB_SIZE = struct.Struct("!q")
 BLOB_TRAILER = struct.Struct("!Q")
-RESPONSE_BLOB_OVERHEAD = BLOB_SIZE.size + BLOB_TRAILER.size
+BLOB_OVERHEAD = BLOB_SIZE.size + BLOB_TRAILER.size
 MAX_HEADER = 65536
 MAX_RESPONSE_HEADER = 4096
 MAX_BLOB_ERROR = 4096
@@ -26,7 +25,7 @@ class RequestBody:
     def __init__(self, query, blobs, limit):
         self.array = query.encode("utf-8")
         self.blobs = blobs
-        self.size = len(self.array) + sum(INPUT_SIZE.size + len(b)
+        self.size = len(self.array) + sum(BLOB_OVERHEAD + len(b)
                                           for b in blobs)
         if (not 2 <= len(self.array) <= 0xffffffff or len(blobs) > MAX_BLOBS or
                 self.size > limit):
@@ -42,9 +41,11 @@ class RequestBody:
 
     def blob_records(self):
         for blob in self.blobs:
-            yield INPUT_SIZE.pack(len(blob))
+            size = len(blob)
+            yield BLOB_SIZE.pack(size)
             if blob:
                 yield blob
+            yield BLOB_TRAILER.pack(size)
 
 
 class ProtocolError(ConnectionError):
@@ -408,7 +409,7 @@ def http_response(response, limit, release):
 
 def _response_body(source, limit, release, header, array_size, count, *, check_end=None):
     start = source.consumed
-    if count > MAX_BLOBS or array_size + RESPONSE_BLOB_OVERHEAD * count > limit:
+    if count > MAX_BLOBS or array_size + BLOB_OVERHEAD * count > limit:
         raise ProtocolError("Invalid query response dimensions or size limit")
     result = QueryResponse(header, source.array(array_size, limit), release)
     remaining = count
@@ -426,12 +427,13 @@ def _response_body(source, limit, release, header, array_size, count, *, check_e
 
     def next_blob():
         size, = BLOB_SIZE.unpack(source.exact(BLOB_SIZE.size))
-        overhead = BLOB_TRAILER.size + (remaining - 1) * RESPONSE_BLOB_OVERHEAD
+        overhead = BLOB_TRAILER.size + (remaining - 1) * BLOB_OVERHEAD
         if abs(size) + overhead + source.consumed - start > limit:
             raise ProtocolError("Response blob exceeds its size limit")
         if size < 0:
             error = source.blob_error(-size)
-            source.successful_bytes(0)
+            if source.successful_bytes(-size) != -size:
+                raise ProtocolError("Incomplete blob error record")
             completed()
             return error
         return ResponseBlob(result, size, source, completed)

@@ -32,13 +32,13 @@ def encode_array(metadata):
         metadata, ensure_ascii=False).encode()
 
 
-def response_body(array, blobs, counts):
+def record_body(array, blobs, counts=None):
     result = array
     for index, blob in enumerate(blobs):
         if isinstance(blob, dict):
             error = json.dumps(blob, ensure_ascii=False).encode()
             result += struct.pack('!q', -len(error)) + error
-            count = 0
+            count = len(error)
         else:
             result += struct.pack('!q', len(blob)) + blob
             count = len(blob)
@@ -52,7 +52,7 @@ def native(metadata, blobs=(), header=OK, *, counts=None):
     array = encode_array(metadata)
     fields = json.dumps(header).encode()
     return (struct.pack("!III", len(fields), len(array), len(blobs))
-            + fields + response_body(array, blobs, counts))
+            + fields + record_body(array, blobs, counts))
 
 
 class FakeSocket:
@@ -88,7 +88,7 @@ class FakeHttpResponse:
     def __init__(self, metadata, blobs=(), *, counts=None, version='4',
                  status=200, fragment=113, content_type='application/json', fail_at_eof=False):
         array = encode_array(metadata)
-        self.body = response_body(array, blobs, counts)
+        self.body = record_body(array, blobs, counts)
         self.status_code = status
         self.headers = {'Content-Type': content_type}
         if version is not None:
@@ -169,7 +169,7 @@ class QueryTransportTests(unittest.TestCase):
         header = b'{"version":4,"token":"adbs_session"}'
         array = json.dumps([{'FindBlob': {'blobs': True}}]).encode()
         expected = (struct.pack('!III', len(header), len(array), 2) + header + array +
-                    struct.pack('!Q', 6) + b'input\x00' + struct.pack('!Q', 0))
+                    struct.pack('!q6sQ', 6, b'input\x00', 6) + struct.pack('!qQ', 0, 0))
         self.assertEqual(sent, expected)
         self.assertFalse(connection.closed)
 
@@ -269,8 +269,9 @@ class QueryTransportTests(unittest.TestCase):
 
     def test_invalid_successful_byte_counts_retire_the_connection(self):
         error = {"status": -1, "info": "missing"}
-        for blob in (b'', b'abc', error):
-            count = 1 if isinstance(blob, dict) else len(blob) + 1
+        size = len(json.dumps(error).encode())
+        for blob, count in ((b'', 1), (b'abc', 4), (error, 0),
+                            (error, size - 1), (error, size + 1)):
             invalid = native([], [blob], counts=[count])
             for frame in (invalid, invalid[:-1], invalid[:-8]):
                 db = self.connector(frame)
@@ -293,7 +294,8 @@ class QueryTransportTests(unittest.TestCase):
                     b'{"status":-1.0,"info":"x"}', b'{"status":-1,"info":"x","foo":1}',
                     b'{"status":-1,"info":"x","info":"y"}'):
             http = FakeHttpResponse([], [{}])
-            record = struct.pack("!q", -len(raw)) + raw + bytes(8)
+            record = struct.pack("!q", -len(raw)) + raw + \
+                struct.pack("!Q", len(raw))
             http.body = b'[]' + record
             for db in (self.connector(prefix + record), self.rest([http])):
                 with self.subTest(raw=raw, client=type(db)), self.assertRaises(ProtocolError):
@@ -429,11 +431,28 @@ class QueryTransportTests(unittest.TestCase):
                         for blob in response:
                             if not isinstance(blob, dict):
                                 blob.read()
-        db = self.rest([])
-        with patch.object(db, '_message_limit', return_value=9):
-            with self.assertRaisesRegex(ValueError, 'size limit'):
-                db.query([], [b''])
-        self.assertFalse(db.http_session.posts)
+
+    def test_upload_limit_includes_every_length_and_trailer(self):
+        blobs = [b'a' * 64, b'', b'xyz']
+        body_size = len(record_body(b'[]', blobs))
+        native_size = 12 + len(b'{"version":4}') + body_size
+        for http, limit in ((False, native_size), (True, body_size)):
+            for available in (limit - 1, limit):
+                with self.subTest(http=http, available=available):
+                    if http:
+                        db = self.rest([FakeHttpResponse([])])
+                        sent = db.http_session.posts
+                    else:
+                        db = self.connector(native([]))
+                        sent = db.conn.sent
+                    with patch.object(db, '_message_limit', return_value=available):
+                        if available < limit:
+                            with self.assertRaisesRegex(ValueError, 'size limit'):
+                                db.query([], blobs)
+                            self.assertFalse(sent)
+                        else:
+                            self.assertEqual(db.query([], blobs), ([], []))
+                            self.assertTrue(sent)
 
     @unittest.skipUnless(sys.implementation.name == 'cpython', 'Requires reference counting')
     def test_completed_responses_do_not_wait_for_cyclic_gc(self):
@@ -771,8 +790,7 @@ class QueryTransportTests(unittest.TestCase):
             # the framing it chooses for an iterable request body.
             request = requests.Request("POST", url, data=options['data'],
                                        headers=options['headers']).prepare()
-            expected = query.encode() + b''.join(
-                struct.pack('!Q', len(blob)) + blob for blob in uploads)
+            expected = record_body(query.encode(), uploads)
             self.assertEqual(b''.join(request.body), expected)
             self.assertEqual(
                 request.headers['Content-Type'], 'application/json')

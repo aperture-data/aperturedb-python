@@ -25,7 +25,7 @@ function decodeBody(bytes, arraySize, blobCount) {
         const count = view.getBigUint64(offset);
         offset += 8;
         if (length < 0n) {
-            if (size > 4096 || count !== 0n) throw new Error('Invalid blob error record.');
+            if (size > 4096 || count !== -length) throw new Error('Invalid blob error record.');
             const error = JSON.parse(utf8(payload));
             if (error?.status !== -1 || typeof error.info !== 'string' || !error.info || Object.keys(error).length !== 2) {
                 throw new Error('Invalid blob error.');
@@ -113,8 +113,9 @@ async function postQuery(url, query, blobs, token) {
     for (const file of blobs) {
         const payload = file instanceof Blob ? file : new Blob([file]);
         const length = new DataView(new ArrayBuffer(8));
-        length.setBigUint64(0, BigInt(payload.size));
-        parts.push(length, payload);
+        length.setBigInt64(0, BigInt(payload.size));
+        // A complete upload has the same bytes for the signed length and unsigned trailer.
+        parts.push(length, payload, length);
     }
     // Fetch computes Content-Length from the composed Blob.
     const body = new Blob(parts, { type: 'application/json' });
