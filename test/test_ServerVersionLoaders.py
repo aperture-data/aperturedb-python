@@ -140,6 +140,22 @@ class TypedGenerators(unittest.TestCase):
                     QueryBuilder.find_command(
                         "connection:Owns", {**body, **duplicate})
 
+    def test_set_selects_descriptors_without_an_explicit_object_type(self):
+        for options in ({}, {'vector': [1.0, 2.0], 'k_neighbors': 2,
+                             'engine': 'Flat', 'metric': 'CS'}):
+            with self.subTest(options=options):
+                spec = Query.spec(set='Faces', **options)
+                query, blobs = spec.query()
+                self.assertEqual(spec.registry_type, '_Descriptor')
+                self.assertEqual(query[0]['FindDescriptor']
+                                 ['with_class'], 'Faces')
+                if options:
+                    self.assertEqual(
+                        query[0]['FindDescriptor']['k_neighbors'], 2)
+                    self.assertEqual(blobs, [struct.pack('2f', 1.0, 2.0)])
+                else:
+                    self.assertFalse(blobs)
+
     def test_typed_selector_query_and_native_descriptor_search(self):
         query, _ = Query.spec(with_class='image:Photos').query()
         self.assertEqual(query[0]['FindImage']['with_class'], 'Photos')

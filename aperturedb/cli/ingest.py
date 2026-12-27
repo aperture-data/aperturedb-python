@@ -96,7 +96,7 @@ def _process_data(data, sample_count, module_name, batchsize, num_workers, stats
 
     client = create_connector()
     try:
-        # Let the loader select the server API before a transformer samples a row.
+        # The loader supplies its client before a transformer samples a row.
         loader = ParallelLoader(client)
         loader.ingest(data, stats=stats, batchsize=batchsize,
                       numthreads=num_workers, transformers=stages)

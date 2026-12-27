@@ -17,6 +17,25 @@ def load_vector_io():
     return module
 
 
+def test_embedding_index_preserves_metadata_and_validates_before_sending():
+    module = load_vector_io()
+    client = Mock(protocol_version=4)
+    with patch.object(module, "_execute") as execute:
+        for name, dimensions, engine in (("_Reserved", 2, "HNSW"),
+                                         ("Faces", 0, "HNSW"),
+                                         ("Faces", 2, "unknown")):
+            with pytest.raises(ValueError):
+                module.add_descriptor_set(
+                    client, name, "CS", dimensions, engine)
+        execute.assert_not_called()
+        module.add_descriptor_set(
+            client, "Faces", "CS", 2, "HNSW", {"tag": "first"})
+        execute.assert_called_once_with(client, [{"CreateIndex": {
+            "target": "descriptor", "class": "Faces", "property": "_blob",
+            "kind": "hnsw", "params": {"dimensions": 2, "metric": "CS"},
+            "metadata": {"tag": "first"}}}])
+
+
 def test_embedding_metadata_updates_only_the_selected_kind():
     module = load_vector_io()
     client = Mock()

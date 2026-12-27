@@ -58,8 +58,10 @@ def test_zero_step_is_invalid():
 def test_transformer_delegates_source_handlers_and_execution_settings():
     source = Rows()
     source.use_dask = True
+    source.sample_count = 3
     transformed = CommonProperties(source)
     assert transformed.use_dask is True
+    assert transformed.sample_count == 3
     assert transformed.error_handler is source.error_handler
     assert transformed.response_handler is source.response_handler
     with pytest.raises(AttributeError):

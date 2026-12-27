@@ -6,6 +6,7 @@ import pytest
 from aperturedb.DataModels import DescriptorDataModel, DescriptorSetDataModel, ImageDataModel
 from aperturedb.DescriptorEngines import descriptor_search
 from aperturedb.Query import ObjectType, Query, generate_add_query
+from aperturedb.QueryError import QueryError
 from aperturedb.Descriptors import Descriptors
 from aperturedb.ServerCompatibility import descriptor_selector, schema_for_display
 from aperturedb.Utils import Utils
@@ -413,9 +414,20 @@ def test_personal_token_commands(version, command):
     db = client()
     db.protocol_version = version
     utils = Utils(db)
-    with patch.object(utils, "execute") as execute:
+    with patch.object(utils, "execute", return_value=([], [])) as execute:
         utils.assign_token("alice", "example")
         utils.remove_token("alice", "example")
     assert [call.args[0] for call in execute.call_args_list] == [
         [{command: {"username": "alice", key: ["example"]}}]
         for key in ("add_tokens", "remove_tokens")]
+
+
+@pytest.mark.parametrize("method", ["assign_token", "remove_token"])
+def test_personal_token_errors_retain_query_details(method):
+    db = client()
+    db.protocol_version = 4
+    utils = Utils(db)
+    failure = QueryError({"status": -1, "info": "Denied"})
+    with patch.object(utils, "execute", side_effect=failure), pytest.raises(QueryError) as caught:
+        getattr(utils, method)("alice", "example")
+    assert caught.value is failure

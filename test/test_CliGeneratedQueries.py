@@ -15,6 +15,43 @@ from aperturedb.ConnectionDataCSV import ConnectionDataCSV
 
 
 class CliGeneratedQueries(unittest.TestCase):
+    def test_csv_transformer_receives_the_loader_client_and_sample_limit(self):
+        from aperturedb.transformers.common_properties import CommonProperties
+        clients = []
+
+        class Probe(CommonProperties):
+            def __init__(self, data, client=None, **kwargs):
+                clients.append(client)
+                super().__init__(data, client=client, **kwargs)
+
+        db = Mock(protocol_version=4)
+        loader_client = Mock(protocol_version=4)
+        worker = Mock(protocol_version=4)
+        db.clone.return_value = loader_client
+        loader_client.clone.return_value = worker
+        db.query.return_value = ([{"GetStatus": {"status": 0}}], [])
+        worker.query.return_value = ([{"AddEntity": {"status": 0}}], [])
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("aperturedb.CommonLibrary.create_connector", return_value=db), \
+                patch.object(ingest, "_create_pipeline", return_value=[Probe]):
+            path = Path(directory) / "people.csv"
+            path.write_text("EntityClass,name\nPerson,first\nPerson,second\n")
+            ingest.from_csv(str(path), ingest_type=ingest.IngestType.ENTITY,
+                            user_transformer=["probe"], sample_count=1, stats=False)
+        self.assertEqual(clients, [loader_client])
+        inserts = [command["AddEntity"] for call in worker.query.call_args_list
+                   for command in call.args[0] if "AddEntity" in command]
+        self.assertEqual([row["properties"]["name"]
+                         for row in inserts], ["first"])
+        db.close.assert_called_once()
+
+    def test_ingest_closes_the_client_if_loader_setup_fails(self):
+        with patch("aperturedb.CommonLibrary.create_connector") as connect, \
+                patch("aperturedb.ParallelLoader.ParallelLoader", side_effect=RuntimeError("setup failed")), \
+                self.assertRaisesRegex(RuntimeError, "setup failed"):
+            ingest._process_data([], 0, "test", 1, 1, False, False)
+        connect.return_value.close.assert_called_once()
+
     def test_croissant_generation_does_not_open_a_connection(self):
         record = SimpleNamespace(name="Records", uuid="records")
         dataset = SimpleNamespace(metadata=SimpleNamespace(record_sets=[record]),
