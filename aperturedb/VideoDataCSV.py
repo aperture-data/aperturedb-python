@@ -53,7 +53,7 @@ class VideoDataCSV(CSVParser.CSVParser):
 
     ``` python
 
-        data = VideoDataCSV("/path/to/VideoData.csv")
+        data = VideoDataCSV("/path/to/VideoData.csv", class_name="Videos")
         loader = ParallelLoader(client)
         loader.ingest(data)
     ```
@@ -62,7 +62,7 @@ class VideoDataCSV(CSVParser.CSVParser):
 
     ``` bash
 
-        adb ingest from-csv /path/to/VideoData.csv --ingest-type VIDEO
+        adb ingest from-csv /path/to/VideoData.csv --ingest-type VIDEO --class-name Videos
     ```
 
 

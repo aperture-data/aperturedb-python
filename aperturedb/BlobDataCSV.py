@@ -37,7 +37,7 @@ class BlobDataCSV(CSVParser.CSVParser):
 
     ``` python
 
-        data = BlobDataCSV("/path/to/BlobData.csv")
+        data = BlobDataCSV("/path/to/BlobData.csv", class_name="Files")
         loader = ParallelLoader(client)
         loader.ingest(data)
     ```

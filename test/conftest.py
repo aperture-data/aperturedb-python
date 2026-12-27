@@ -1,3 +1,6 @@
+from functools import partial
+from pathlib import Path
+
 import pytest
 from aperturedb.Connector import Connector
 from aperturedb.ConnectorRest import ConnectorRest
@@ -86,80 +89,80 @@ def check_response_regressions(queries, input_blobs, responses, output_blobs, in
     assert type(input_index) is int and input_index >= 0
 
 
+@pytest.fixture
+def media_csv(tmp_path):
+    from PIL import Image
+
+    Image.new("RGB", (12, 8), "blue").save(tmp_path / "photo.png")
+    (tmp_path / "file.bin").write_bytes(b"\x00file\xff")
+    for name, filename in (("images", "photo.png"), ("blobs", "file.bin")):
+        (tmp_path / f"{name}.adb.csv").write_text(
+            "filename,id,constraint_id\n" +
+            "".join(f"{filename},{i},{i}\n" for i in range(10)))
+    (tmp_path / "bboxes.adb.csv").write_text(
+        "id,x_pos,y_pos,width,height,box_id\n" +
+        "".join(f"{i},0,0,6,4,{i}\n" for i in range(10)))
+    return tmp_path
+
+
 @pytest.fixture()
 def insert_data_from_csv(db, request):
-    """
-    A helper function that processes various .csv files supported
-    by aperturedb, and maps a corresponding DataCSV class that can be
-    used to parse semantics of the .csv file
-    """
-    def insert_data_from_csv(in_csv_file, rec_count=-1, expected_error_count=0, loader_result_lambda=None):
-        if rec_count > 0 and rec_count < 80 or "descriptorset" in in_csv_file:
-            request.param = False
-            print("Not enough records to test parallel loader. Using serial loader.")
-        file_data_pair = {
-            "./input/persons.adb.csv": EntityDataCSV,
-            "./input/images.adb.csv": ImageDataCSV,
-            "./input/connections-persons-images.adb.csv": ConnectionDataCSV,
-            "./input/bboxes.adb.csv": BBoxDataCSV,
-            "./input/blobs.adb.csv": BlobDataCSV,
-            "./input/descriptorset.adb.csv": DescriptorSetDataCSV,
-            "./input/setA.adb.csv": DescriptorDataCSV,
-            "./input/setB.adb.csv": DescriptorDataCSV,
-            "./input/s3_images.adb.csv": ImageDataCSV,
-            "./input/http_images.adb.csv": ImageDataCSV,
-            "./input/bboxes-constraints.adb.csv": BBoxDataCSV,
-            "./input/gs_images.adb.csv": ImageDataCSV,
-            "./input/images_to_modify.adb.csv": ImageDataCSV,
-            "./input/images_to_modify.adb.csv": ImageDataCSV,
-            "./input/persons-exist-base.adb.csv": EntityDataCSV,
-            "./input/persons-some-exist.adb.csv": EntityDataCSV,
-            "./input/http_videos.adb.csv": VideoDataCSV,
-            "./input/s3_videos.adb.csv": VideoDataCSV,
-            "./input/gs_videos.adb.csv": VideoDataCSV,
-        }
-        use_dask = False
-        if hasattr(request, "param"):
-            use_dask = request.param
-        data = file_data_pair[in_csv_file](in_csv_file, use_dask=use_dask,
-                                           blobs_relative_to_csv=True)
+    """Load a test CSV using its application classes and verify the indexes."""
+    images = partial(ImageDataCSV, class_name="Photos")
+    boxes = partial(BBoxDataCSV, class_name="Boxes", image_class="Photos")
+    videos = partial(VideoDataCSV, class_name="Videos")
+    readers = {
+        "persons.adb.csv": EntityDataCSV,
+        "images.adb.csv": images,
+        "connections-persons-images.adb.csv": ConnectionDataCSV,
+        "bboxes.adb.csv": boxes,
+        "blobs.adb.csv": partial(BlobDataCSV, class_name="Files"),
+        "descriptorset.adb.csv": DescriptorSetDataCSV,
+        "setA.adb.csv": DescriptorDataCSV,
+        "setB.adb.csv": DescriptorDataCSV,
+        "s3_images.adb.csv": images,
+        "http_images.adb.csv": images,
+        "bboxes-constraints.adb.csv": boxes,
+        "gs_images.adb.csv": images,
+        "images_to_modify.adb.csv": images,
+        "persons-exist-base.adb.csv": EntityDataCSV,
+        "persons-some-exist.adb.csv": EntityDataCSV,
+        "http_videos.adb.csv": videos,
+        "s3_videos.adb.csv": videos,
+        "gs_videos.adb.csv": videos,
+    }
 
-        setattr(data, "response_handler", check_response_regressions)
-        data.strict_response_validation = True
+    def insert_data_from_csv(in_csv_file, rec_count=-1, expected_error_count=0,
+                             loader_result_lambda=None, error_handler=None):
+        name = Path(in_csv_file).name
+        use_dask = getattr(request, "param", False)
+        if 0 < rec_count < 80 or "descriptorset" in name:
+            use_dask = False
+        data = readers[name](str(in_csv_file), use_dask=use_dask,
+                             blobs_relative_to_csv=True, strict_response_validation=True)
+        data.response_handler = check_response_regressions
+        data.error_handler = error_handler
 
         if rec_count != -1:
             data = data[:rec_count]
 
         loader = ParallelLoader(db)
-        loader.ingest(data, batchsize=503,
-                      numthreads=4,
-                      stats=True,
-                      )
+        loader.ingest(data, batchsize=503, numthreads=4, stats=True)
 
-        # make sure all indices are present
-        if hasattr(data, "get_indices"):
-            expected_indices = data.get_indices()
-            observed_indices = loader.get_existing_indices()
-            for tp, classes in expected_indices.items():
-                for cls, props in classes.items():
-                    for prop in props:
-                        err_msg = (
-                            f"Index {prop} not found for {cls}, "
-                            f"{expected_indices=}, {observed_indices=}"
-                        )
-                        assert prop in observed_indices[tp][cls], err_msg
+        for selector, props in data.get_indices().get("entity", {}).items():
+            if not props:
+                continue
+            indexes = loader.utils.get_indexes(
+                "entity", selector, kind="ordered")
+            active = {i["property"] for i in indexes if not i.get("disabled")}
+            assert set(props) <= active, (selector, props, active)
         assert (loader.error_counter > 0) == (expected_error_count > 0)
         assert len(data) - \
             loader.get_succeeded_queries() == expected_error_count
         if loader_result_lambda is not None:
             loader_result_lambda(loader, data)
 
-        # Preserve loader so that dask manager is not auto deleted.
-        # ---------------
-        # Previously, dask's cluster and client were entirely managed in a context
-        # inside dask manager. A change upstream broke that, and now we keep the DM
-        # in scope just so that we can do computations after ingestion, as those
-        # things are lazily evaluated.
+        # Keep the loader's Dask client alive for lazy computations.
         return data, loader
 
     return insert_data_from_csv

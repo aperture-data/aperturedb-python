@@ -150,7 +150,7 @@ class ImageDataCSV(CSVParser.CSVParser, ImageDataProcessor):
 
     ``` python
 
-        data = ImageDataCSV("/path/to/ImageData.csv")
+        data = ImageDataCSV("/path/to/ImageData.csv", class_name="Photos")
         loader = ParallelLoader(client)
         loader.ingest(data)
     ```
@@ -159,7 +159,7 @@ class ImageDataCSV(CSVParser.CSVParser, ImageDataProcessor):
 
     ``` bash
 
-        adb ingest from-csv /path/to/ImageData.csv --ingest-type IMAGE
+        adb ingest from-csv /path/to/ImageData.csv --ingest-type IMAGE --class-name Photos
     ```
 
 
@@ -352,7 +352,7 @@ class ImageSparseAddDataCSV(SparseAddingDataCSV, ImageDataProcessor):
 
     ```python
 
-        data = ImageSparseAddDataCSV("/path/to/ImageData.csv")
+        data = ImageSparseAddDataCSV("/path/to/ImageData.csv", class_name="Photos")
         loader = ParallelLoader(client)
         loader.ingest(data)
     ```

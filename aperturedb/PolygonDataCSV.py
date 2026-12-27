@@ -47,7 +47,7 @@ class PolygonDataCSV(CSVParser.CSVParser):
 
     ``` python
 
-        data = PolygonDataCSV("/path/to/PolygonData.csv")
+        data = PolygonDataCSV("/path/to/PolygonData.csv", class_name="Regions", image_class="Photos")
         loader = ParallelLoader(client)
         loader.ingest(data)
     ```

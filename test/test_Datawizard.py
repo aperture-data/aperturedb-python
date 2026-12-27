@@ -59,44 +59,34 @@ class TestDataWizardEntities():
         assert all(p["risk_factor"] == (p["age"] - 60) // 10 for p in persons)
 
 
-class TestDataWizardImages():
-    def test_get_images(self, insert_data_from_csv, db):
-        loaded, _ = insert_data_from_csv(
-            "./input/images.adb.csv", rec_count=10)
-        images = Images.retrieve(db, Query.spec(limit=10))
-        assert isinstance(
-            images, Images), f"{type(images)} is not an instance of Images"
-        logger.info(f"\n{images.inspect()}")
-        assert images != None
-        assert len(images) <= 10
+class TestDataWizardImages:
+    def test_get_images(self, insert_data_from_csv, db, media_csv):
+        insert_data_from_csv(media_csv / "images.adb.csv")
+        images = Images.retrieve(db, Query.spec(with_class="Photos", limit=10))
+        assert isinstance(images, Images)
+        metadata = images.inspect(use_thumbnails=False)
+        assert sorted(metadata["id"]) == list(range(10))
 
 
-class TestDataWizardBlobs():
-    def test_get_blobs(self, insert_data_from_csv, db):
-        loaded, _ = insert_data_from_csv("./input/blobs.adb.csv", rec_count=10)
-        blobs = Blobs.retrieve(db, Query.spec(limit=10))
-        assert isinstance(
-            blobs, Blobs), f"blobs is not an instance of Blobs = {blobs}"
-        logger.info(f"\n{blobs.inspect()}")
-        assert blobs != None
-        assert len(blobs) <= 10
+class TestDataWizardBlobs:
+    def test_get_blobs(self, insert_data_from_csv, db, media_csv):
+        insert_data_from_csv(media_csv / "blobs.adb.csv")
+        blobs = Blobs.retrieve(db, Query.spec(with_class="Files", limit=10))
+        assert isinstance(blobs, Blobs)
+        assert sorted(blobs.inspect()["id"]) == list(range(10))
 
 
-class TestDataWizardBoundingBoxes():
-    def test_get_bounding_boxes(self, insert_data_from_csv, db):
-        loaded, _ = insert_data_from_csv(
-            "./input/images.adb.csv", rec_count=10)
-        loaded, _ = insert_data_from_csv(
-            "./input/bboxes.adb.csv", rec_count=10)
-        bboxes = BoundingBoxes.retrieve(db, Query.spec(limit=10))
-        assert isinstance(
-            bboxes, BoundingBoxes), f"bboxes is not an instance of BoundingBoxes = {bboxes}"
-        logger.info(f"\n{bboxes.inspect()}")
-        assert bboxes != None
-        assert len(bboxes) <= 10
+class TestDataWizardBoundingBoxes:
+    def test_get_bounding_boxes(self, insert_data_from_csv, db, media_csv):
+        insert_data_from_csv(media_csv / "images.adb.csv")
+        insert_data_from_csv(media_csv / "bboxes.adb.csv")
+        boxes = BoundingBoxes.retrieve(
+            db, Query.spec(with_class="Boxes", limit=10))
+        assert isinstance(boxes, BoundingBoxes)
+        assert sorted(boxes.inspect()["box_id"]) == list(range(10))
 
 
-def make_people(count: int = 1) -> List[object]:
+def make_people(count: int, image_path: str) -> List[object]:
     class Side(Enum):
         RIGHT = 1
         LEFT = 2
@@ -115,14 +105,14 @@ def make_people(count: int = 1) -> List[object]:
         dominant_hand: Hand = None
 
     def make_hand(side: Side) -> Hand:
-        hand = Hand(side=side, url="input/images/0079.jpg")
+        hand = Hand(side=side, url=image_path)
         hand.fingers = [Finger(nail_clean=True) if random.randint(
             0, 1) == 1 else Finger(nail_clean=False) for i in range(5)]
         hand.thumb = hand.fingers[0]
         return hand
 
     people = []
-    for i in range(10):
+    for i in range(count):
         person = Person(name=f"adam{i + 1}")
         left_hand = make_hand(Side.LEFT)
         right_hand = make_hand(Side.RIGHT)
@@ -133,7 +123,7 @@ def make_people(count: int = 1) -> List[object]:
 
 
 class TestQueryBuilder():
-    def test_all_info_preserved(self):
+    def test_all_info_preserved(self, media_csv):
         # this will create 10 people entities.
         # Each person will have 2 hands (+1 connection via dominant hand)
         # Each hand will have 10 fingers (+2 connections via thumb)
@@ -141,7 +131,7 @@ class TestQueryBuilder():
         # Nodes per person = 1 + 3 + 12 = 16 (The commands will be generated with if not found)
         # Connections per person = 3 for hand 12 for fingers
         # Commands = 16 + 15 = 31
-        people = make_people(10)
+        people = make_people(10, str(media_csv / "photo.png"))
         total_commands = []
         total_blobs = []
         for person in people:

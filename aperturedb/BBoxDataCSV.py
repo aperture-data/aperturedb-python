@@ -45,7 +45,7 @@ class BBoxDataCSV(CSVParser.CSVParser):
 
     ``` python
 
-        data = BBoxDataCSV("/path/to/BoundingBoxesData.csv")
+        data = BBoxDataCSV("/path/to/BoundingBoxesData.csv", class_name="Boxes", image_class="Photos")
         loader = ParallelLoader(client)
         loader.ingest(data)
     ```
