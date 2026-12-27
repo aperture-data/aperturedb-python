@@ -33,7 +33,8 @@ Dataset wrappers follow the same rule and create independent sessions in forked
 workers before sending queries.
 
 On 0.20.0, `query_stream()` exposes the buffered response through the same
-iterator. The SDK supplies a version 1 result header. A transaction failure
+iterator. The SDK supplies a version 1 result header with outcome `applied`
+for successful reads and writes. A transaction failure
 can lack a command position and a commit outcome. In that case the SDK
 returns an empty result array, sets `outcome` to `unknown`, and preserves
 the server's message in `header["info"]`. Check what was saved before retrying.
@@ -114,8 +115,15 @@ the command array.
 For a correctly framed upload error or incomplete upload, a command that
 needs unavailable data gets `status` set to `-1`, an `info` message and the
 zero-based `blob_index`. The same applies to commands that need its result.
-Independent commands still run. The query can return status `200` and
-outcome `applied`. Check command results before retrying any writes.
+Independent commands still run. Check the query header and every command
+result before retrying any writes.
+
+- If a required input is unavailable and no write succeeds, the query
+  returns status `422`, outcome `blocked` and code `input_unavailable`.
+  This includes read-only queries such as a `FindDescriptor` missing
+  its search vector. Successful reads keep their results and output blobs.
+- If any write ran successfully, the query can return `200` with outcome
+  `completed` even when other commands could not use their inputs.
 
 An add with `if_not_found` can reuse an existing match without the upload.
 For a partial video, `AddVideo` can use the valid prefix when an explicit
@@ -160,15 +168,20 @@ most recent response. The 1.0.0 query header contains `version`, `status` and
 `outcome`. Errors add `code`. If `code` is `blob_count_mismatch`, compare
 `expected_blobs` and `received_blobs`.
 
-Query status follows HTTP. A 200 means the query completed. Check each
-command as well. A 4xx or 5xx explains why the query or its delivery
-failed. Use `outcome` to decide what to do about writes.
+On protocol v4, a successful query always returns status `200` and outcome
+`completed`. This applies to reads, writes, mixed batches and authentication.
+Check each command and output blob as well. A 4xx or 5xx explains why
+the query or its delivery failed. Use `outcome` to decide whether a write
+can be retried.
 
 | Outcome | Meaning and next action |
 | --- | --- |
-| `applied` | The query completed. If the result is unavailable, fetch it separately. Repeating writes can duplicate changes. |
-| `rejected` | No changes were made. Correct the request or restore access before retrying. |
+| `completed` | The query finished. Check each command before repeating a write. |
+| `rejected` | The server refused the query before execution. Correct the request or restore access before retrying. |
+| `blocked` | A required input was unavailable and no write succeeded. Check each affected upload. |
+| `failed` | A read failed during execution. Check available command results and output blobs. |
 | `rolled_back` | Changes were undone. Earlier results and output blobs remain useful for diagnosis. |
+| `stalled` | The query executed and any writes committed. The server could not prepare the result. Retrieve results separately. Never repeat the write. |
 | `unknown` | The server could not confirm whether changes were saved. Check the affected records before resubmitting. |
 
 A complete v4 response with status `502`, outcome `unknown` and code
@@ -236,7 +249,7 @@ skipped. Slicing an SDK generator retains its source positions. For example,
 `generator[2:8:2][::-1]` reports input indices 6, 4 and 2, including through
 transformers. A plain Python list supplied to the loader starts at 0.
 
-A generator can define `error_handler(self, error)`. Each rejected request,
+A generator can define `error_handler(self, error)`. Each request error,
 unexpected command status or failed output blob produces one `QueryError`. A request error
 without a reliable command position has no input position. Its `query` and
 `blobs` contain the submitted batch. When the position is known, they contain
@@ -249,10 +262,16 @@ sets, `set_index` identifies the transaction in the sequence. These positions
 are independent of graph reference IDs such as `_ref`.
 
 Each response callback receives only the output blobs for its input.
+Its `responses.header` describes the entire query.
 Use `blobs_start`, `_blob_index` and `_blobs_start` directly with that
 callback's blob list. The raw response retains positions in the full
 request's output. A failure's `command_index` always refers to the submitted
 command array.
+
+For a failed upload, `error.response["blob_index"]` identifies the input
+blob in the submitted batch. The loader never retries `input_unavailable`,
+even with `retry_failed_batches=True`. Use `client.query()` or
+`execute_query()` to inspect independent read results after a query error.
 
 For a failed output blob, `error.blob_index` gives its zero-based index in
 the full response. The response handler receives the error dict alongside
@@ -275,20 +294,22 @@ is independent and partial ingestion is acceptable, use
 loader.ingest(generator, batchsize=100, retry_failed_batches=True)
 ```
 
-`ParallelQuery.query()` supports the same option. When a rejected or rolled-back
-query identifies exactly one invalid command, unexpected match count or
-schema error, the loader removes the whole affected input. It submits the
+`ParallelQuery.query()` supports the same option. The loader can retry
+queries with outcome `rejected`, `failed` or `rolled_back`. If the server
+identifies exactly one invalid command, unexpected match count or schema
+error, the loader removes the whole affected input. It submits the
 remaining independent inputs together. Each further retry must identify
 another failed input.
 Invalid inputs identified before submission can also be omitted.
-Original indices survive omissions. The loader never retries an applied query,
-a transport failure, an oversized response or an uncertain write. Dask and `ParallelQuerySet` reject the option.
+Original indices survive omissions. The loader never retries outcomes
+`completed`, `blocked`, `stalled` or `unknown`, transport failures or oversized
+responses. Dask and `ParallelQuerySet` reject the option.
 
 `get_times()` records each attempt. `error_counter` counts failed attempts
 and worker errors. Use `get_succeeded_queries()` to count successful inputs
-and `get_succeeded_commands()` to count accepted commands. A request error
-without command results cannot establish any successful command count,
-even when the server reports `result_unavailable`.
+and `get_succeeded_commands()` to count accepted commands. The loader
+cannot count individual successes if the server returns no command
+results. With `stalled`, any writes still committed. Never repeat them.
 
 ## Stream large responses
 

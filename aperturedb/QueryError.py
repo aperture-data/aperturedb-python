@@ -80,10 +80,11 @@ class QueryInput:
 
 
 class QueryError(Exception):
-    """A rejected request, an unexpected command result or a failed output blob.
+    """A request error, an unexpected command result or a failed output blob.
 
     All indices are zero-based. `command_index` addresses the submitted request.
     `blob_index` addresses the full response's output blobs when delivery fails.
+    For a failed upload, `response["blob_index"]` identifies the input blob.
     `input_index` identifies the generator item and `input_command_index` the
     command within that item. An unattributed request error has no indices.
     `query` and `blobs` hold the original item when known, or the entire
@@ -126,7 +127,8 @@ class QueryError(Exception):
             value = getattr(self, field)
             if value is not None:
                 fields.append(f"{field}={value}")
-        message = f"{self.command or 'Query'} failed"
+        message = ("Result preparation failed" if self.outcome == "stalled"
+                   else f"{self.command or 'Query'} failed")
         if fields:
             message += f" ({', '.join(fields)})"
         if self.info:
@@ -144,8 +146,9 @@ class QueryError(Exception):
             "token_expired": "Your session has expired.",
             "unauthenticated": "Authentication is required.",
             "forbidden": "You do not have permission to execute this query.",
+            "input_unavailable": "A required upload failed or was incomplete.",
             "result_too_large": "Request fewer records, properties or files.",
-            "result_unavailable": "The query completed but the result is unavailable.",
+            "result_unavailable": "The result is unavailable.",
             "write_unconfirmed": "Check whether your changes were saved before retrying.",
             "unavailable": "The database is temporarily unavailable."
         }
@@ -164,6 +167,9 @@ class QueryError(Exception):
         self.query_status = header["status"]
         self.outcome = header["outcome"]
         self.code = self.code or header.get("code")
+        if self.outcome == "stalled":
+            self.info = (f"{self.response.get('info', '')} The query executed and any writes committed. "
+                         "Retrieve results separately. Do not repeat the write.").strip()
         return self
 
     @classmethod

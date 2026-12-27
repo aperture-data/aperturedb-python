@@ -148,13 +148,15 @@ def validate_header(header):
         raise ProtocolError(
             f"Expected ApertureDB protocol version {PROTOCOL_VERSION}")
     outcome = header.get("outcome")
-    if type(status) is not int or outcome not in (
-            "applied", "rejected", "rolled_back", "unknown"):
-        raise ProtocolError("Invalid query status or outcome")
+    if type(status) is not int:
+        raise ProtocolError("Invalid query status")
     if status == 200:
-        if outcome != "applied" or len(header) != 3:
+        if outcome != "completed" or len(header) != 3:
             raise ProtocolError("Invalid success header")
     else:
+        if outcome not in (
+                "rejected", "blocked", "failed", "rolled_back", "stalled", "unknown"):
+            raise ProtocolError("Invalid query error outcome")
         code = header.get("code")
         if not 400 <= status <= 599 or not isinstance(code, str) or not code or any(
                 c not in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in code):

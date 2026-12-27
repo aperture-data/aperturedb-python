@@ -13,7 +13,7 @@ from aperturedb.QueryError import QueryError
 from aperturedb.types import QueryResults
 
 
-OK = {"version": 4, "status": 200, "outcome": "applied"}
+OK = {"version": 4, "status": 200, "outcome": "completed"}
 REJECTED = QueryResults([], {"version": 4, "status": 401, "outcome": "rejected",
                              "code": "unauthenticated"})
 EXPIRED = QueryResults([], {**REJECTED.header, "code": "token_expired"})
@@ -98,7 +98,7 @@ def test_login_command_failure_preserves_header(connector, monkeypatch):
         connector._authenticate("alice", password="private!")
     error = caught.value
     assert error.query_status == 200
-    assert error.outcome == "applied"
+    assert error.outcome == "completed"
     assert error.status == -1
     assert error.command_index == 0
     assert "private!" not in repr(error.query)
@@ -149,8 +149,11 @@ def test_failed_login_does_not_retry_original_query(connector, monkeypatch):
     QueryResults([], dict(REJECTED.header, code="write_unconfirmed",
                  status=500, outcome="unknown")),
     QueryResults([], dict(REJECTED.header, code="result_unavailable",
-                 status=500, outcome="applied")),
+                 status=500, outcome="stalled")),
+    QueryResults([], dict(REJECTED.header, code="input_unavailable",
+                 status=422, outcome="blocked")),
     QueryResults([], dict(REJECTED.header, outcome="rolled_back")),
+    QueryResults([], dict(REJECTED.header, outcome="failed")),
     QueryResults(
         [{"AddEntity": {"status": -1, "info": "Token expired."}}], OK),
     QueryResults([{"AddEntity": {"status": 0}}], EXPIRED.header),

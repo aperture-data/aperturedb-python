@@ -130,9 +130,9 @@ class ParallelLoader(ParallelQuery.ParallelQuery):
             batchsize (int, optional): The size of batch to be used. Defaults to 1.
             numthreads (int, optional): Number of workers to create. Defaults to 4.
             stats (bool, optional): If stats need to be presented, realtime. Defaults to False.
-            retry_failed_batches (bool, optional): Retry independent inputs after a confirmed
-                rejection, omitting the input with the failing command. Disabled by default.
-                Unsupported with Dask.
+            retry_failed_batches (bool, optional): Retry independent inputs after a rejection,
+                read failure or rollback with one identifiable invalid input. Omit that
+                input from the retry. Disabled by default. Unsupported with Dask.
             transformers (list, optional): A Transformer class, a callable, or a list of Transformer classes/callables to apply to the data. Defaults to None.
         """
         logger.info(

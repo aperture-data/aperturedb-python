@@ -452,11 +452,11 @@ def execute_query(client: Connector, query: Commands, blobs: Optional[Blobs] = N
         batch.failed.update(item.index for item in batch.inputs)
         errors = QueryError.request_errors(
             response, request, batch.inputs, set_index)
-        # Never replay a committed write or an ambiguous rejection.
+        # Only retry when the server confirms no writes survived.
         eligible = {"invalid_command": (422, -1), "unexpected_count": (409, 3),
                     "schema_error": (422, 5)}
         if (len(errors) == 1 and errors[0].command_index is not None
-                and header["outcome"] in ("rejected", "rolled_back")
+                and header["outcome"] in ("rejected", "failed", "rolled_back")
                 and eligible.get(header["code"]) == (header["status"], errors[0].status)
                 and errors[0].response.keys() == {"status", "info"}):
             batch.rejected_input = errors[0].input_index

@@ -13,7 +13,7 @@ from aperturedb.QueryError import IncompleteBlobError, QueryError
 from aperturedb.Subscriptable import Subscriptable
 from aperturedb.types import QueryResults
 
-OK = {"version": 4, "status": 200, "outcome": "applied"}
+OK = {"version": 4, "status": 200, "outcome": "completed"}
 
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 
@@ -183,7 +183,7 @@ class ExampleCompatibilityTests(unittest.TestCase):
                 self.assertEqual(failure.exception.command_index, 0)
                 self.assertEqual(failure.exception.status, status)
                 self.assertEqual(failure.exception.query_status, 200)
-                self.assertEqual(failure.exception.outcome, "applied")
+                self.assertEqual(failure.exception.outcome, "completed")
                 self.assertEqual(list(target.iterdir()), [])
 
     def test_http_example_preserves_unattributed_request_errors(self):

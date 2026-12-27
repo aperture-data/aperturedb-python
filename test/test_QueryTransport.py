@@ -23,7 +23,7 @@ from aperturedb._query_wire import (
     native_response)
 
 
-OK = {"version": 4, "status": 200, "outcome": "applied"}
+OK = {"version": 4, "status": 200, "outcome": "completed"}
 INVALID = {"version": 4, "status": 400,
            "outcome": "rejected", "code": "invalid_request"}
 
@@ -87,14 +87,15 @@ class FakeSocket:
 
 class FakeHttpResponse:
     def __init__(self, metadata, blobs=(), *, counts=None, version='4',
-                 status=200, fragment=113, content_type='application/json', fail_at_eof=False):
+                 status=200, outcome="completed", fragment=113,
+                 content_type='application/json', fail_at_eof=False):
         array = encode_array(metadata)
         self.body = record_body(array, blobs, counts)
         self.status_code = status
         self.headers = {'Content-Type': content_type}
         if version is not None:
             self.headers["ApertureDB-Version"] = version
-        self.headers["ApertureDB-Outcome"] = "applied"
+        self.headers["ApertureDB-Outcome"] = outcome
         self.headers["ApertureDB-Array-Size"] = str(len(array))
         self.headers["ApertureDB-Blob-Count"] = str(len(blobs))
         self.fragment = fragment
@@ -632,9 +633,8 @@ class QueryTransportTests(unittest.TestCase):
                   "code": "backend_response_lost"}
         commands = [{"AddBlob": {"class": "NoReplay"}}]
         for stream in (False, True):
-            lost = FakeHttpResponse([], status=502)
-            lost.headers.update({"ApertureDB-Outcome": "unknown",
-                                 "ApertureDB-Code": header["code"]})
+            lost = FakeHttpResponse([], status=502, outcome="unknown")
+            lost.headers["ApertureDB-Code"] = header["code"]
             http = self.rest([lost, FakeHttpResponse([])])
             tcp = self.connector(native([], header=header) + native([]))
             connection = tcp.conn
@@ -687,6 +687,108 @@ class QueryTransportTests(unittest.TestCase):
             b''.join(connection.sent).count(b'AddEntity'), 1)
         self.assertTrue(connection.closed)
 
+    def test_successful_reads_and_writes_share_one_outcome(self):
+        read = {"FindEntity": {"with_class": "Record"}}
+        write = {"AddEntity": {"class": "Record"}}
+        for commands in ([read], [write], [write, read]):
+            results = [{name: {"status": 0}}
+                       for command in commands for name in command]
+            tcp = self.connector(native(results))
+            http = self.rest([FakeHttpResponse(results)])
+            for db in (tcp, http):
+                with self.subTest(transport=type(db), commands=commands):
+                    response, _ = db.query(commands)
+                    self.assertEqual(response.header, OK)
+                    self.assertEqual(db.response_header, OK)
+                    self.assertTrue(db.last_query_ok())
+
+    def test_failed_reads_keep_prior_results_without_replay(self):
+        commands = [{"FindBlob": {"blobs": True}}, {"FindEntity": {"unique": True}},
+                    {"GetStatus": {}}]
+        array = [{"FindBlob": {"status": 0, "returned": 1, "blobs_start": 0}},
+                 {"FindEntity": {"status": 3, "info": "No match."}},
+                 {"GetStatus": None}]
+        for status, code, results, blobs in (
+                (409, "unexpected_count", array, [b"diagnostic"]),
+                (500, "internal_error", [], [])):
+            header = dict(version=4, status=status,
+                          outcome="failed", code=code)
+            reply = FakeHttpResponse(
+                results, blobs, status=status, outcome="failed")
+            reply.headers["ApertureDB-Code"] = code
+            tcp = self.connector(native(results, blobs, header))
+            http = self.rest([reply])
+            for db in (tcp, http):
+                with self.subTest(transport=type(db), status=status):
+                    response, output = db.query(commands)
+                    self.assertEqual(response.header, header)
+                    self.assertEqual(response, results)
+                    self.assertEqual(output, blobs)
+                    self.assertFalse(db.last_query_ok())
+            self.assertEqual(len(http.http_session.posts), 1)
+            self.assertEqual(len(tcp.conn.sent), 1)
+
+    def test_blocked_writes_keep_read_results_and_input_positions(self):
+        commands = [{"FindBlob": {"blobs": True}},
+                    {"AddBlob": {"class": "Files"}}]
+        results = [{"FindBlob": {"status": 0, "returned": 1, "blobs_start": 0}},
+                   {"AddBlob": {"status": -1, "info": "Missing upload.", "blob_index": 0}}]
+        header = dict(version=4, status=422, outcome="blocked",
+                      code="input_unavailable")
+        reply = FakeHttpResponse(
+            results, [b"first"], status=422, outcome="blocked")
+        reply.headers["ApertureDB-Code"] = header["code"]
+        tcp = self.connector(native(results, [b"first"], header))
+        http = self.rest([reply])
+        for db in (tcp, http):
+            with self.subTest(transport=type(db)):
+                response, output = db.query(
+                    commands, [UploadError("unavailable")])
+                self.assertEqual(response.header, header)
+                self.assertEqual(response, results)
+                self.assertEqual(output, [b"first"])
+                self.assertFalse(db.last_query_ok())
+        self.assertEqual(len(http.http_session.posts), 1)
+        self.assertEqual(b"".join(tcp.conn.sent).count(b"AddBlob"), 1)
+
+    def test_stalled_queries_are_not_replayed(self):
+        find = {"FindEntity": {"with_class": "Record"}}
+        add = {"AddEntity": {"class": "Record"}}
+        for command, status, code in (
+                (find, 422, "result_too_large"),
+                (find, 500, "result_unavailable"),
+                (add, 500, "result_unavailable")):
+            header = dict(version=4, status=status,
+                          outcome="stalled", code=code)
+            reply = FakeHttpResponse([], status=status, outcome="stalled")
+            reply.headers["ApertureDB-Code"] = code
+            tcp = self.connector(native([], header=header))
+            http = self.rest([reply])
+            for db in (tcp, http):
+                with self.subTest(transport=type(db), command=command, status=status):
+                    results, _ = db.query([command])
+                    self.assertEqual(results.header, header)
+                    self.assertFalse(db.last_query_ok())
+            self.assertEqual(len(http.http_session.posts), 1)
+            self.assertEqual(len(tcp.conn.sent), 1)
+
+    def test_outcome_must_match_query_status_across_transports(self):
+        for status, outcome in (
+                (200, "rejected"), (200, "rolled_back"), (200, "unknown"),
+                (200, "failed"), (200, "blocked"), (200, "stalled"),
+                (200, "applied"), (200, "retrieved"), (200, "other"),
+                (400, "completed"), (500, "completed"), (500, "applied"),
+                (500, "retrieved"), (500, "skipped"), (500, "committed"), (500, "other")):
+            header = dict(version=4, status=status, outcome=outcome)
+            reply = FakeHttpResponse([], status=status, outcome=outcome)
+            if status != 200:
+                header["code"] = "invalid_request" if status == 400 else "internal_error"
+                reply.headers["ApertureDB-Code"] = header["code"]
+            for db in (self.connector(native([], header=header)), self.rest([reply])):
+                with self.subTest(transport=type(db), header=header), self.assertRaises(ProtocolError):
+                    db.query([])
+                self.assertFalse(db.connected)
+
     def test_error_headers_require_paired_blob_diagnostics(self):
         mismatch = {"version": 4, "status": 400, "outcome": "rejected",
                     "code": "blob_count_mismatch"}
@@ -694,8 +796,7 @@ class QueryTransportTests(unittest.TestCase):
                        dict(mismatch, expected_blobs=1),
                        dict(mismatch, received_blobs=-1, expected_blobs=1),
                        dict(OK, received_blobs=1, expected_blobs=1),
-                       dict(OK, code="invalid_request"),
-                       dict(OK, outcome="unknown")):
+                       dict(OK, code="invalid_request")):
             db = self.connector(native([], header=header))
             with self.subTest(header=header), self.assertRaises(ProtocolError):
                 db.query([])
@@ -878,9 +979,8 @@ class QueryTransportTests(unittest.TestCase):
             "status": 3, "info": "Expected 1 match but found 0."}}, {"AddImage": None}]
         fields = dict(version=4, status=409,
                       outcome="rolled_back", code="unexpected_count")
-        http = FakeHttpResponse(array, status=409)
-        http.headers.update(
-            {"ApertureDB-Outcome": "rolled_back", "ApertureDB-Code": "unexpected_count"})
+        http = FakeHttpResponse(array, status=409, outcome="rolled_back")
+        http.headers["ApertureDB-Code"] = "unexpected_count"
         for db in (self.connector(native(array, header=fields)), self.rest([http])):
             results, blobs = db.query(
                 [{"AddEntity": {}}, {"FindEntity": {}}, {"AddImage": {}}])

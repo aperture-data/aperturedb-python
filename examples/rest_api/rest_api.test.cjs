@@ -2,11 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { decodeReply, checkReply, postQuery } = require('./rest_api.js');
 const type = 'application/json';
-const ok = { version: 4, status: 200, outcome: 'applied' };
+const ok = { version: 4, status: 200, outcome: 'completed' };
 const array = ' [{"FindBlob":{"status":0,"name":"é"}}] \n';
 function headers(count = 0) {
     return new Headers({ 'Content-Type': type, 'ApertureDB-Version': '4',
-        'ApertureDB-Outcome': 'applied', 'ApertureDB-Array-Size': String(Buffer.byteLength(array)),
+        'ApertureDB-Outcome': ok.outcome, 'ApertureDB-Array-Size': String(Buffer.byteLength(array)),
         'ApertureDB-Blob-Count': String(count) });
 }
 function body(blobs = [], json = array, counts = []) {
@@ -61,6 +61,47 @@ test('validates the version, byte sizes, blob count and record framing', () => {
         assert.throws(() => decodeReply(body([error], array, [count]), headers(1), 200), /Invalid blob error/);
     }
     assert.throws(() => decodeReply(data.subarray(0, -1), headers(1), 200));
+});
+test('requires completed on success and a failure outcome on errors', () => {
+    const h = headers();
+    for (const outcome of ['rejected', 'blocked', 'failed', 'rolled_back', 'stalled', 'unknown']) {
+        h.set('ApertureDB-Outcome', outcome);
+        assert.throws(() => decodeReply(body(), h, 200), /Invalid success/);
+        h.set('ApertureDB-Code', 'test_error');
+        assert.equal(decodeReply(body(), h, 500).header.outcome, outcome);
+        h.delete('ApertureDB-Code');
+    }
+    for (const outcome of ['completed', 'applied', 'retrieved', 'skipped', 'committed']) {
+        h.set('ApertureDB-Outcome', outcome);
+        if (outcome !== 'completed') assert.throws(() => decodeReply(body(), h, 200), /Invalid success/);
+        h.set('ApertureDB-Code', 'test_error');
+        assert.throws(() => decodeReply(body(), h, 500), /Invalid error/);
+        h.delete('ApertureDB-Code');
+    }
+});
+test('a blocked upload retains earlier results and reports the input blob index', () => {
+    const query = [{ FindBlob: { blobs: true } }, { AddBlob: { class: 'File' } }];
+    const results = [{ FindBlob: { status: 0, returned: 1, blobs_start: 0 } },
+        { AddBlob: { status: -1, info: 'Missing upload.', blob_index: 0 } }];
+    const json = JSON.stringify(results);
+    const h = headers(1);
+    h.set('ApertureDB-Array-Size', String(Buffer.byteLength(json)));
+    h.set('ApertureDB-Outcome', 'blocked');
+    h.set('ApertureDB-Code', 'input_unavailable');
+    const reply = decodeReply(body([Buffer.from('first')], json), h, 422);
+    assert.throws(() => checkReply(query, reply), { command_index: 1, status: -1, query_status: 422,
+        code: 'input_unavailable', outcome: 'blocked', blob_index: 0, reply });
+    assert.deepEqual(reply.json, results);
+    assert.deepEqual(reply.blobs, [Buffer.from('first')]);
+});
+test('a stalled query warns that writes committed', () => {
+    const h = headers();
+    h.set('ApertureDB-Array-Size', '2');
+    h.set('ApertureDB-Outcome', 'stalled');
+    h.set('ApertureDB-Code', 'result_unavailable');
+    const reply = decodeReply(body([], '[]'), h, 500);
+    assert.throws(() => checkReply([{ AddEntity: { class: 'Record' } }], reply),
+        { outcome: 'stalled', query_status: 500, message: /writes committed.*Do not repeat the write/ });
 });
 test('retains named rollback results and reports the failed position', () => {
     const query = [{ AddImage: {} }, { FindImage: {} }, { AddImage: {} }];

@@ -106,7 +106,7 @@ class ProtocolCompatibilityTests(unittest.TestCase):
             results, blobs = client.query(commands, [
                 b"first", failure, failure, PartialUpload(b"prefix", 200000), b""])
             self.assertEqual(results.header, {
-                "version": 4, "status": 200, "outcome": "applied"})
+                "version": 4, "status": 200, "outcome": "completed"})
             self.assertEqual(blobs, [])
             self.assertFalse(client.last_query_ok())
             self.assertEqual([row["AddBlob"]["status"]
@@ -115,8 +115,46 @@ class ProtocolCompatibilityTests(unittest.TestCase):
                 self.assertEqual(
                     results[index]["AddBlob"]["blob_index"], index)
                 self.assertTrue(results[index]["AddBlob"]["info"])
-            results, blobs = client.query([{"FindBlob": {
-                "with_class": name, "sort": "slot", "blobs": True}}])
+            # The missing upload is unnecessary when a conditional add finds a match.
+            matched, blobs = client.query([commands[1]], [failure])
+            self.assertEqual(matched.header, {
+                "version": 4, "status": 200, "outcome": "completed"})
+            self.assertEqual(matched[0]["AddBlob"]["status"], 2)
+            self.assertFalse(blobs)
+            self.assertTrue(client.last_query_ok())
+
+            find = {"FindBlob": {"with_class": name,
+                                 "sort": "slot", "blobs": True}}
+            blocked = {"version": 4, "status": 422, "outcome": "blocked",
+                       "code": "input_unavailable"}
+            results, blobs = client.query([commands[3]], [failure])
+            self.assertEqual(results.header, blocked)
+            self.assertEqual(results[0]["AddBlob"]["blob_index"], 0)
+            self.assertEqual(results[0]["AddBlob"]["status"], -1)
+            self.assertFalse(client.last_query_ok())
+            self.assertFalse(blobs)
+
+            with client.query_stream([find, commands[2], commands[3]],
+                                     [failure, PartialUpload(b"prefix", 12)]) as reply:
+                self.assertEqual(reply.header, blocked)
+                self.assertEqual(reply.json[0]["FindBlob"]["status"], 0)
+                for index in (1, 2):
+                    detail = reply.json[index]["AddBlob"]
+                    self.assertEqual(detail["status"], -1)
+                    self.assertEqual(detail["blob_index"], index - 1)
+                self.assertEqual([blob.read()
+                                 for blob in reply.blobs], [b"first", b""])
+
+            search = {"FindDescriptor": {"with_class": name, "engine": "Flat",
+                                         "k_neighbors": 1}}
+            results, blobs = client.query([search], [failure])
+            self.assertEqual(results.header, blocked)
+            self.assertEqual(results[0]["FindDescriptor"]["blob_index"], 0)
+            self.assertEqual(results[0]["FindDescriptor"]["status"], -1)
+            self.assertFalse(blobs)
+            self.assertFalse(client.last_query_ok())
+
+            results, blobs = client.query([find])
             self.assert_success(results)
             self.assertEqual(blobs, [b"first", b""])
         finally:
@@ -152,7 +190,7 @@ class ProtocolCompatibilityTests(unittest.TestCase):
         try:
             with client.query_stream(commands, [upload] * 3) as reply:
                 self.assertEqual(reply.header, {
-                    "version": 4, "status": 200, "outcome": "applied"})
+                    "version": 4, "status": 200, "outcome": "completed"})
                 self.assertEqual([row["AddVideo"]["status"]
                                   for row in reply.json], [-1, -1, 0], reply.json)
                 self.assertEqual(list(reply.blobs), [])
@@ -191,12 +229,25 @@ class ProtocolCompatibilityTests(unittest.TestCase):
         self.assertFalse(client.last_query_ok())
         current, _ = client.query(
             [{"FindBlob": {"with_class": name, "results": {"count": True}}}])
+        self.assert_success(current)
         self.assertEqual(current[0]["FindBlob"]["count"], 0)
         self.assertEqual(result.header["code"], "blob_count_mismatch")
 
+        result, blobs = client.query([
+            {"FindBlob": {"with_class": name, "results": {"count": True}}},
+            {"FindEntity": {"with_class": name, "unique": True}},
+            {"GetStatus": {}}])
+        self.assertEqual(result.header, {
+            "version": 4, "status": 409, "outcome": "failed", "code": "unexpected_count"})
+        self.assertEqual(result[0]["FindBlob"]["count"], 0)
+        self.assertEqual(result[1]["FindEntity"]["status"], 3)
+        self.assertEqual(result[2], {"GetStatus": None})
+        self.assertFalse(blobs)
+        self.assertFalse(client.last_query_ok())
+
     def assert_success(self, response):
         self.assertEqual(response.header, {
-                         "version": 4, "status": 200, "outcome": "applied"})
+                         "version": 4, "status": 200, "outcome": "completed"})
 
         self.assertIsInstance(response, list, response)
         for command in response:

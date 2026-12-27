@@ -10,7 +10,7 @@ import pytest
 
 from aperturedb.CommonLibrary import execute_query
 from aperturedb.Connector import Connector
-from aperturedb.types import QueryResults
+from aperturedb.types import QueryResults, UploadError
 from aperturedb.ParallelLoader import ParallelLoader
 from aperturedb.ParallelQuery import ParallelQuery
 from aperturedb.ParallelQuerySet import ParallelQuerySet
@@ -91,7 +91,7 @@ def test_raw_status_checks_positive_and_negative_failures():
         assert db.check_status(db.response) == status
         assert not db.last_query_ok()
     db.response = [{"AddEntity": {"status": 2}}, {"FindEntity": {"status": 1}}]
-    db.response_header = {"status": 200, "outcome": "applied", "version": 4}
+    db.response_header = {"status": 200, "outcome": "completed", "version": 4}
     assert db.last_query_ok()
 
 
@@ -233,8 +233,8 @@ def test_invalid_blob_positions_prevent_all_callbacks(row):
 
 
 @pytest.mark.parametrize("detail", [
-    rejection(["AddEntity"] * 2, 1,
-              code="result_unavailable", outcome="applied"),
+    QueryResults([], {"status": 500, "version": 4,
+                 "outcome": "stalled", "code": "result_unavailable"}),
     rejection(["AddEntity"] * 2, 1,
               code="write_unconfirmed", outcome="unknown"),
     rejection(["AddEntity"] * 2, 1, code="internal_error"),
@@ -247,7 +247,7 @@ def test_invalid_blob_positions_prevent_all_callbacks(row):
     QueryResults([{"AddEntity": failure()}, {"AddEntity": failure()}],
                  {"status": 422, "version": 4, "outcome": "rejected", "code": "invalid_command"}),
 ])
-def test_replay_requires_confirmed_rejection_and_an_exact_position(detail):
+def test_replay_requires_confirmed_no_changes_and_an_exact_position(detail):
     rows = Inputs([add(0), add(1)])
     db = client((detail, []))
     loader = ParallelQuery(db)
@@ -287,6 +287,81 @@ def test_malformed_arrays_publish_no_partial_success(response):
     assert loader.get_succeeded_commands() == loader.get_succeeded_queries() == 0
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_failed_read_retry_requires_opt_in_and_keeps_input_positions(retry):
+    read = [{"FindEntity": {"with_class": "Record"}}]
+    unique = [{"FindEntity": {"with_class": "Record", "unique": True}}]
+    rows = Inputs([(read, []), (unique, []), (read, [])])
+    failed = rejection(["FindEntity"] * 3, 1, status=3, outcome="failed")
+    success = {"FindEntity": {"status": 0, "count": 0}}
+    failed[0] = success
+    completed = QueryResults([success, success], {
+        "version": 4, "status": 200, "outcome": "completed"})
+    db = client((failed, []), (completed, []))
+    loader = ParallelQuery(db)
+    loader.query(rows, numthreads=1, batchsize=3, retry_failed_batches=retry)
+    error, = rows.errors
+    assert (error.query_status, error.outcome, error.code) == (
+        409, "failed", "unexpected_count")
+    assert error.command_index == error.input_index == 1
+    assert list(rows.results) == ([0, 2] if retry else [])
+    assert db.query.call_count == (3 if retry else 2)
+    if retry:
+        assert db.query.call_args.args == (read + read, [])
+        assert rows.results[0][2].header == completed.header
+
+
+@pytest.mark.parametrize("status, code", [
+    (422, "result_too_large"), (500, "result_unavailable")])
+def test_stalled_results_warn_against_repeating_writes(status, code):
+    header = {"version": 4, "status": status,
+              "outcome": "stalled", "code": code}
+    error = QueryError.from_header(header)
+    assert "The query executed and any writes committed" in error.info
+    assert "Retrieve results separately" in error.info
+    assert "Do not repeat the write" in str(error)
+    assert "Query failed" not in str(error)
+
+
+@pytest.mark.parametrize("name", ["AddBlob", "FindDescriptor"])
+def test_unavailable_input_preserves_data_and_is_never_retried(name):
+    find = {"FindBlob": {"blobs": True}}
+    search = {"FindDescriptor": {"with_class": "Vectors", "k_neighbors": 1}}
+    unavailable = ({"AddBlob": {"class": "Files"}}
+                   if name == "AddBlob" else search)
+    missing = UploadError("unavailable")
+    rows = Inputs([([search], [bytes(4)]), ([find, unavailable], [missing])])
+    detail = failure(blob_index=1)
+    header = {"version": 4, "status": 422, "outcome": "blocked",
+              "code": "input_unavailable"}
+    results = QueryResults([
+        {"FindDescriptor": {"status": 0}},
+        {"FindBlob": {"status": 0, "returned": 1, "blobs_start": 0}},
+        {name: detail}], header)
+    output = [b"earlier"]
+    db = Mock()
+    db.query.return_value = results, output
+    errors = []
+    code, response, blobs = execute_query(db, [search, find, unavailable],
+                                          [bytes(4), missing], error_handler=errors.append)
+    assert code == 1 and response is results and blobs == output
+    assert response[1]["FindBlob"]["blobs_start"] == 0
+    assert errors[0].response is detail and errors[0].blob_index is None
+
+    db = client((results, output))
+    loader = ParallelQuery(db)
+    loader.query(rows, numthreads=1, batchsize=2, retry_failed_batches=True)
+    assert db.query.call_count == 2  # Connection check and the original batch.
+    assert not rows.results
+    error, = rows.errors
+    assert (error.query_status, error.outcome, error.code) == (
+        422, "blocked", "input_unavailable")
+    assert (error.command_index, error.input_index,
+            error.input_command_index) == (2, 1, 1)
+    assert error.response["blob_index"] == 1
+    assert error.blob_index is None and error.blobs == [missing]
+
+
 def test_request_error_with_output_cannot_confirm_rollback():
     rows = Inputs([add(0), add(1)])
     db = client((rejection(["AddEntity"] * 2, 1), [b"unexpected"]))
@@ -317,9 +392,9 @@ def test_partial_command_errors_are_reported_without_replay():
     assert loader.error_counter == 1
 
 
-def test_failed_output_blobs_keep_their_indices_and_never_replay_an_applied_batch():
+def test_failed_output_blobs_keep_their_indices_and_never_replay_a_read():
     rows = Inputs([([{"FindBlob": {"blobs": True}}], []) for _ in range(3)])
-    header = {"status": 200, "outcome": "applied", "version": 4}
+    header = {"status": 200, "outcome": "completed", "version": 4}
     results = QueryResults([{"FindBlob": {"status": 0, "blobs_start": start, "returned": count}}
                             for start, count in ((0, 1), (1, 3), (4, 1))], header)
     output = [b'first', failure(), b'next', failure(), b'last']
@@ -328,7 +403,10 @@ def test_failed_output_blobs_keep_their_indices_and_never_replay_an_applied_batc
     loader.query(rows, numthreads=1, batchsize=3, retry_failed_batches=True)
     assert db.query.call_count == 2
     assert [(e.input_index, e.command_index, e.blob_index, e.outcome)
-            for e in rows.errors] == [(1, 1, 1, "applied"), (1, 1, 3, "applied")]
+            for e in rows.errors] == [(1, 1, 1, "completed"), (1, 1, 3, "completed")]
+    for _, _, response, _ in rows.results.values():
+        assert response.header == header
+        assert response.header is not header
     assert rows.results[0][-1] == [b'first']
     assert rows.results[1][-1] == output[1:4]
     assert rows.results[2][-1] == [b'last']

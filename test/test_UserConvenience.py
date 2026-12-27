@@ -23,7 +23,7 @@ def reply(data, headers, timeout):
     return SimpleNamespace(
         status_code=200,
         headers={"Content-Type": "application/json",
-                 "ApertureDB-Version": "4", "ApertureDB-Outcome": "applied",
+                 "ApertureDB-Version": "4", "ApertureDB-Outcome": "completed",
                  "ApertureDB-Blob-Count": "0", "ApertureDB-Array-Size": str(len(metadata))},
         iter_content=lambda chunk_size: iter([metadata]),
         close=lambda: None)

@@ -5,11 +5,11 @@ from unittest.mock import Mock
 import pytest
 
 from aperturedb.QueryError import QueryError
-from aperturedb.types import QueryResults
+from aperturedb.types import QueryResults, UploadError
 from aperturedb_workflows.batcher import SymbolicBatcher
 
 
-APPLIED = {"version": 4, "status": 200, "outcome": "applied"}
+COMPLETED = {"version": 4, "status": 200, "outcome": "completed"}
 
 
 def test_incomplete_input_cannot_use_the_next_inputs_blob():
@@ -31,7 +31,7 @@ def test_incomplete_input_cannot_use_the_next_inputs_blob():
                        "code": "write_unconfirmed"}), None, "write_unconfirmed"),
     (QueryResults([{"FindEntity": {"status": 0}},
                    {"AddBlob": {"status": 4, "info": "Result too large."}}],
-                  APPLIED), 1, None),
+                  COMPLETED), 1, None),
 ])
 def test_rejected_flush_does_not_leave_a_replayable_batch(response, index, code):
     execute = Mock(return_value=(response, []))
@@ -52,18 +52,36 @@ def test_rejected_flush_does_not_leave_a_replayable_batch(response, index, code)
     execute.assert_called_once()
 
 
-def test_callback_ranges_skip_prolog_and_other_inputs():
+def test_blocked_write_preserves_upload_index_and_clears_the_batch():
+    detail = {"status": -1, "info": "Source unavailable.", "blob_index": 0}
+    results = QueryResults([{"AddBlob": detail}], {
+        "version": 4, "status": 422, "outcome": "blocked", "code": "input_unavailable"})
+    execute = Mock(return_value=(results, []))
+    batcher = SymbolicBatcher(execute, 1)
+    with pytest.raises(QueryError) as error:
+        batcher.add([{"AddBlob": {"class": "Files"}}],
+                    [UploadError("missing")])
+    assert error.value.outcome == "blocked"
+    assert error.value.response["blob_index"] == 0
+    assert error.value.blob_index is None
+    batcher.flush()
+    execute.assert_called_once()
+
+
+@pytest.mark.parametrize("first", [
+    {"AddEntity": {"class": "Input"}}, {"FindEntity": {}}])
+def test_callback_ranges_skip_prolog_and_other_inputs(first):
     responses = [{"FindBlob": {"status": 0, "blobs_start": 0, "returned": 1}},
-                 {"AddEntity": {"status": 0}},
+                 {next(iter(first)): {"status": 0}},
                  {"FindEntity": {"status": 0}},
                  {"FindVideo": {"status": 0, "blobs_start": 1, "returned": 2,
                                 "entities": [{"_blobs_start": 1, "_blobs_count": 2}]}},
                  {"FindEntity": {"status": 0}}]
-    execute = Mock(return_value=(QueryResults(responses, APPLIED),
+    execute = Mock(return_value=(QueryResults(responses, COMPLETED),
                                  [b"prolog", b"a", b"b"]))
     batcher = SymbolicBatcher(execute, 3, prolog=lambda: [{"FindBlob": {"blobs": True}}],
                               epilog=lambda: [{"FindEntity": {}}])
-    batcher.add([{"AddEntity": {"class": "Input"}}])
+    batcher.add([first])
     callback = Mock(side_effect=RuntimeError("handler failed"))
     with pytest.raises(RuntimeError, match="handler failed"):
         batcher.add(iter([{"FindEntity": {}}, {"FindVideo": {
@@ -74,8 +92,8 @@ def test_callback_ranges_skip_prolog_and_other_inputs():
                        "entities": [{"_blobs_start": 0, "_blobs_count": 2}]}},
     ], [b"a", b"b"])
     callback_results = callback.call_args.args[0]
-    assert callback_results.header == APPLIED
-    assert callback_results.header is not APPLIED
+    assert callback_results.header == COMPLETED
+    assert callback_results.header is not COMPLETED
     assert responses[3]["FindVideo"]["blobs_start"] == 1
     assert responses[3]["FindVideo"]["entities"][0]["_blobs_start"] == 1
     batcher.flush()

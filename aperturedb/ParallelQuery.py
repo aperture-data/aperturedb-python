@@ -251,9 +251,9 @@ class ParallelQuery(Parallelizer.Parallelizer):
             batchsize (int, optional): Number of queries per transaction. Defaults to 1.
             numthreads (int, optional): Number of parallel workers. Defaults to 4.
             stats (bool, optional): Show statistics at end of query execution. Defaults to False.
-            retry_failed_batches (bool, optional): Allow independent inputs to be retried
-                after a confirmed rejection. The entire input containing the failed
-                command is omitted. Disabled by default. Unsupported with Dask
+            retry_failed_batches (bool, optional): Retry independent inputs after a rejection,
+                read failure or rollback with one identifiable invalid input. Omit that
+                input from the retry. Disabled by default. Unsupported with Dask
                 and ParallelQuerySet.
             transformers (list, optional): A Transformer class, a callable, or a list of Transformer classes/callables to apply to the data. Defaults to None.
         """

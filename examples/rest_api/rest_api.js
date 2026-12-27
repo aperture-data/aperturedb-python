@@ -64,10 +64,10 @@ function decodeReply(bytes, headers, status) {
     const code = value('Code');
     const header = { version: PROTOCOL_VERSION, status, outcome };
     if (status === 200) {
-        if (outcome !== 'applied' || code !== null) throw new Error('Invalid success header.');
+        if (outcome !== 'completed' || code !== null) throw new Error('Invalid success header.');
     } else {
-        if (status < 400 || status > 599 || !code || !/^[a-z0-9_]+$/.test(code) ||
-            !['applied', 'rolled_back', 'rejected', 'unknown'].includes(outcome)) {
+        if (!Number.isInteger(status) || status < 400 || status > 599 || !code || !/^[a-z0-9_]+$/.test(code) ||
+            !['rejected', 'blocked', 'failed', 'rolled_back', 'stalled', 'unknown'].includes(outcome)) {
             throw new Error('Invalid error header.');
         }
         header.code = code;
@@ -145,9 +145,13 @@ function checkReply(query, reply) {
         }
     });
     if (failure || header.status !== 200) {
-        const info = failure?.info || (header.code === 'write_unconfirmed'
-            ? 'Check whether your changes were saved before retrying.' : header.code.replaceAll('_', ' '));
-        const message = failure ? 'Command [' + failure.command_index + '] · ' + info : info;
+        let message = failure ? 'Command [' + failure.command_index + '] · ' + failure.info
+            : header.code.replaceAll('_', ' ');
+        if (header.outcome === 'stalled') {
+            message += '\nThe query executed and any writes committed. Retrieve results separately. Do not repeat the write.';
+        } else if (header.outcome === 'unknown') {
+            message += '\nCheck whether your changes were saved before retrying.';
+        }
         throw Object.assign(new Error(message), failure,
             { query_status: header.status, outcome: header.outcome, code: header.code, reply });
     }

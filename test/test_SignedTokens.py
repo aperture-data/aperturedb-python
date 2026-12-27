@@ -13,7 +13,7 @@ from aperturedb.QueryError import QueryError
 from aperturedb.types import QueryResults
 
 
-OK = {"version": 4, "status": 200, "outcome": "applied"}
+OK = {"version": 4, "status": 200, "outcome": "completed"}
 REJECTED = QueryResults([], {"version": 4, "status": 401, "outcome": "rejected",
                              "code": "unauthenticated"})
 EXPIRED = QueryResults([], {**REJECTED.header, "code": "token_expired"})
