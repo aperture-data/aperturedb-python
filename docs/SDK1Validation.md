@@ -18,10 +18,10 @@ graph queries, image similarity, LangChain and CSV ingestion with indexing.
 
 ## ApertureDB 1.0.0
 
-The runner checks the running `occipital` service against the package's
-`aperturedata/occipital` build tag before and after testing. The server version
-and full commit must match the tag. Set `OPT_EXPECTED_BRANCH=main` to require
-a release build. Omitting `ADB_COMPOSE` selects the `dev` package.
+Before and after testing, the runner verifies that the running `occipital`
+container uses the package's exact `aperturedata/occipital` build tag and
+the local image ID for that tag. The version and full commit in the container's
+environment must match the tag. Omitting `ADB_COMPOSE` selects the `dev` package.
 
 The full suite also checks connection pooling, session handling, attributed
 query failures, process-worker reauthentication, model-backed helpers and CLI

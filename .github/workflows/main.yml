@@ -72,7 +72,6 @@ jobs:
         DOCKER_BUILDKIT: 1
         COMPOSE_DOCKER_CLI_BUILD: 1
         ADB_COMPOSE: oci://aperturedata/aperturedb-compose-single-node:dev
-        OPT_EXPECTED_BRANCH: main
       run: RUN_TESTS=true ./ci.sh
       shell: bash
 
