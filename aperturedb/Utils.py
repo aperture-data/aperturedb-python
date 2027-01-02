@@ -425,8 +425,9 @@ class Utils(object):
         print(f"=============================================")
 
     def _index_selector(self, target, class_name):
-        if (isinstance(class_name, str) and ":" in class_name and
-                not isinstance(target, dict) and target != "connection"):
+        # Only generic entity selectors accept a type prefix. A concrete
+        # object target already identifies the type, so its class is literal.
+        if target in (None, "entity") and isinstance(class_name, str) and ":" in class_name:
             object_type, application_class = class_name.split(":", 1)
             targets = set(OBJECT_TYPES.values()) - {"connection"}
             if object_type in targets:
@@ -704,7 +705,7 @@ class Utils(object):
         return self.create_vector_index(name, dim, metric, engine, properties)
 
     def get_vector_indexes(self, class_name: Optional[str] = None) -> List[dict]:
-        """Read the vector indexes on descriptor classes, one entry per index kind."""
+        """Read vector indexes, optionally filtering by the literal descriptor class name."""
         return [index for index in self.get_indexes(target="descriptor", class_name=class_name,
                                                     property_key="_blob")
                 if index["kind"] in VECTOR_ENGINES]

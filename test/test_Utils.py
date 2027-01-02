@@ -18,6 +18,15 @@ class TestUtils():
     def test_get_descriptorset_list(self, utils):
         assert utils.get_descriptorset_list() == []
 
+    def test_vector_index_uses_literal_class_name(self, utils):
+        classes = {"Features": 3, "descriptor:Features": 5}
+        for name, dimensions in classes.items():
+            assert utils.create_vector_index(name, dimensions, kind="flat")
+        for name, dimensions in classes.items():
+            indexes = utils.get_vector_indexes(name)
+            assert [(i["class"], i["params"]["dimensions"])
+                    for i in indexes] == [(name, dimensions)]
+
     def test_censor_tokens(self):
         from aperturedb.LoggingUtils import censor_tokens
 
