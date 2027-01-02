@@ -36,18 +36,12 @@ class SparseAddingDataCSV(CSVParser.CSVParser):
         idx = self.df.index.start + idx
         query_set = []
 
-        hold_props_keys = self.props_keys
-        self.props_keys = []
-        self.command = "Find" + self.entity
-        self.constraint_keyword = "constraints"
-        entity_find = self._basic_command(
-            idx, custom_fields={"results": {"count": True}})
-        # proceed to second command if count == 0
+        constraints = self.parse_constraints(idx)
+        entity_find = self._parsed_command(
+            "Find" + self.entity, {"results": {"count": True}}, constraints)
         condition_find_failed = {"results": {0: {"count": ["==", 0]}}}
-        self.props_keys = hold_props_keys
-        self.command = "Add" + self.entity
-        self.constraint_keyword = "if_not_found"
-        entity_add = self._basic_command(idx)
+        entity_add = self._parsed_command(
+            "Add" + self.entity, constraints=constraints, properties=self.parse_properties(idx))
         query_set.append(entity_find)
         query_set.append([condition_find_failed, entity_add])
 

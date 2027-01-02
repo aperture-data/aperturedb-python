@@ -1,276 +1,123 @@
-from aperturedb import CSVParser
-import logging
-import hashlib  # for sha1
+import hashlib
 from datetime import datetime
 
-logger = logging.getLogger(__name__)
+from aperturedb.EntityUpdateDataCSV import ConditionalUpdateCSV
 
 
-class BlobNewestDataCSV(CSVParser.CSVParser):
+class BlobNewestDataCSV(ConditionalUpdateCSV):
     """
-    **ApertureDB General CSV Parser for Maintaining a Blob set with changing blob data.**
+    Insert missing blobs and conditionally update existing blobs.
 
-      Use this only when deleting entities is ok.
+    Use the identity columns and update guards from ``SingleEntityUpdateDataCSV``.
+    Both metadata updates and blob replacements require every guard to match.
 
-      Update an Entity which has an associated blob to the data in the CSV
-      What this means is:
-      - If it doesn't exist, add it.
-      - If it exists and the blob hasn't changed, update it.
-      - If it exists and the blob has changed, delete and re-add it.
-
-       This means if these elements are part of a graph where they are linked by connections
-        these connections will be need to be regenerated afterwards.
-
-       Additionally note that this loader does not notice if a entity is removed.
-       - If you wish to clean up removed entities, an increasing load id will cause
-         all existing entities to be updated to the newest, and you can delete
-         using the old load id.
-
-       This class utilizes 3 conditionals
-       - normal constraint_ to select the element
-       - a series of updateif_ to determine if an update is necessary
-       - one or more prop_ and the associated updateif blob conditionals
-         to determine if a update or an delete/add is appropriate
-
-       Generated fields
-        Format is: `gen_<type>_name`
-
-        type:
-        - blobsha1 - the sha1 for the blob is calculated
-        - blobsize - the length in bytes of the blob is calculate
-        - insertdate - ISO Format of date ( this will always change! )
-
-        the result is then used to identify if a blob has changed.
-
-        The generated fields are to be left empty in the CSV input.
-
-        Summary
-         This requires a constraint to be able to check if an id exists, and a generated prop
-          to be able to detect if the blob matches. It will ensure only one entity exists with
-          the constraints and matching the managed blob constraints.
-
-    !!! note
-        Is backed by a CSV file with the following columns (format optional):
-
-            ``filename``, ``PROP_NAME_1``, ... ``PROP_NAME_N``, ``constraint_PROP1``, ``format``
-
-            OR
-
-            ``url``, ``PROP_NAME_1``, ... ``PROP_NAME_N``, ``constraint_PROP1``, ``format``
-
-            OR
-
-            ``s3_url``, ``PROP_NAME_1``, ... ``PROP_NAME_N``, ``constraint_PROP1``, ``format``
-
-            OR
-
-            ``gs_url``, ``PROP_NAME_1``, ... ``PROP_NAME_N``, ``constraint_PROP1``, ``format``
-            ...
+    Each generated comparison requires its matching generated property.
+    Use an empty ``gen_blobsha1_sha`` column to store the blob's SHA-1 in
+    ``sha`` and an empty ``updateif_blobsha1_sha`` column to check it. When
+    the stored value matches, only metadata is updated. When it differs, the
+    existing entity is deleted and reinserted, removing its connections.
+    Other generated values are ``blobsize`` (bytes) and ``insertdate`` (ISO time).
+    Without generated comparisons only metadata changes.
 
     Example CSV file::
 
-        filename,id,label,constraint_id,format,dataset_ver,updateif>_dataset_ver,gen_blobsha1_sha
-        /home/user/file1.jpg,321423532,dog,321423532,jpg,2,2,
-        /home/user/file2.jpg,42342522,cat,42342522,png,2,2,
-        ...
+        filename,id,label,constraint_id,version,updateif_<version,gen_blobsha1_sha,updateif_blobsha1_sha
+        file1.jpg,321423532,dog,321423532,2,2,,
 
     Example usage:
 
-    ``` python
-
-        data = ImageForceNewestDataCSV("/path/to/WorkingImageDataset.csv")
-        loader = ParallelLoader(client)
-        loader.ingest(data)
+    ```python
+        data = ImageForceNewestDataCSV("/path/to/images.csv", class_name="Photos",
+                                       blobs_relative_to_csv=True)
+        ParallelQuerySet(client).query(data)
     ```
-
-    !!! info
-        In the above example, the constraint_id ensures that an Image with the specified
-        id would be only inserted if it does not already exist in the database.
     """
-    UPDATE_CONSTRAINT_PREFIX = "updateif_"
     GENERATE_PROP_PREFIX = "gen_"
+    known_generators = {"blobsize", "blobsha1", "insertdate"}
 
     def __init__(self, entity_class: str, filename: str, **kwargs):
-        self.known_generators = ["blobsize", "blobsha1", "insertdate"]
         self.entity = entity_class
-        self.keys_set = False
         super().__init__(filename, **kwargs)
-        self._setupkeys()
 
-        self._generated_cache = {}
+    def validate(self):
+        super().validate()
+        self.generated = {}
+        properties = []
+        for key in self.props_keys:
+            if not key.startswith(self.GENERATE_PROP_PREFIX):
+                properties.append(key)
+                continue
+            action, _, prop = key.removeprefix(
+                self.GENERATE_PROP_PREFIX).partition("_")
+            if action not in self.known_generators or not prop or prop in self.generated:
+                raise ValueError(f"Invalid generated column {key!r}")
+            self.generated[prop] = action
+        self.props_keys = properties
+        self.generated_checks = []
+        guards = []
+        for key, column, op in self.search_keys:
+            action, _, prop = column.partition("_")
+            if op == "==" and action in self.known_generators and prop:
+                if self.generated.get(prop) != action:
+                    raise ValueError(
+                        f"{key!r} requires {self.GENERATE_PROP_PREFIX}{column}")
+                self.generated_checks.append(prop)
+            else:
+                guards.append((key, column, op))
+        self.search_keys = guards
+        return True
 
-    def _setupkeys(self):
-        if not self.keys_set:
-            self.keys_set = True
-            self.props_keys = [x for x in self.header[1:]
-                               if not (x.startswith(CSVParser.CONSTRAINTS_PREFIX)
-                                       or x.startswith(BlobNewestDataCSV.UPDATE_CONSTRAINT_PREFIX)
-                                       or x.startswith(BlobNewestDataCSV.GENERATE_PROP_PREFIX))]
-            self.generated_keys = [x for x in self.header[1:]
-                                   if x.startswith(BlobNewestDataCSV.GENERATE_PROP_PREFIX)]
-            self.constraints_keys = [x for x in self.header[1:]
-                                     if x.startswith(CSVParser.CONSTRAINTS_PREFIX)]
-            self.search_keys = [x for x in self.header[1:]
-                                if x.startswith(BlobNewestDataCSV.UPDATE_CONSTRAINT_PREFIX)]
-
-    # derived class interface for retrieving blob
     def read_blob(self, idx):
-        raise Exception(
-            "No Blob Defined for BlobNewestDataCSV ( requires subclass )")
-
-    # creates generated data for an index based on supplied action
-    def parse_generated(self, idx, action):
-        generated = None
-        if action == "blobsize":
-            blob = self.read_blob(idx)
-            generated = len(blob)
-        elif action == "blobsha1":
-            blob = self.read_blob(idx)
-            generated = hashlib.sha1(blob).hexdigest()
-        elif action == "insertdate":
-            generated = datetime.now().isoformat()
-        else:
-            raise Exception(f"Unable to generate data for action {action}")
-        return generated
-
-    # filter in or out generated constraints
-    def filter_generated_constraints(self, return_generated=False):
-        filtered = []
-        prefix_len = len(BlobNewestDataCSV.UPDATE_CONSTRAINT_PREFIX)
-        for key in self.search_keys:
-            key_postfix = key[prefix_len:]
-            if "_" in key_postfix:
-                (action, *proplist) = key_postfix.split('_')
-                if action in self.known_generators:
-                    if return_generated:
-                        filtered.append(key)
-                else:
-                    # not a match - verify that this is a known property then.
-                    if key_postfix[0] in [">", "<"]:
-                        key_postfix = key_postfix[1:]
-                    if key_postfix not in self.props_keys:
-                        raise Exception(
-                            f"Column {key} is a constraint, but {key_postfix} does not match a column, and {action} is not a known generated constraint type")
-                    else:
-                        if not return_generated:
-                            filtered.append(key)
-            else:
-                if not return_generated:
-                    filtered.append(key)
-        return filtered
-
-    # create generated constraints for specific index
-    # match controls if constrain will be a positive selection (True) or negative(False)
-    def create_generated_constraints(self, idx, match=True):
-        constraints = {}
-        generated_keys = self.filter_generated_constraints(
-            return_generated=True)
-        prefix_len = len(BlobNewestDataCSV.UPDATE_CONSTRAINT_PREFIX)
-        for key in generated_keys:
-            (action, *proplist) = key[prefix_len:].split('_')
-            prop = '_'.join(proplist)
-            op = "==" if match else "!="
-            cache_key = f"{idx}_{action}"
-            v = None
-            if cache_key in self._generated_cache:
-                v = self._generated_cache[cache_key]
-            else:
-                v = self.parse_generated(idx, action)
-                # save result
-                self._generated_cache[cache_key] = v
-            constraints[prop] = [op, v]
-        return constraints
-
-    # create generated props for specific index
-    def create_generated_props(self, idx):
-        prefix_len = len(BlobNewestDataCSV.GENERATE_PROP_PREFIX)
-        properties = {}
-        blob = None
-        for generate in self.generated_keys:
-            (action, *proplist) = generate[prefix_len:].split('_')
-            prop = '_'.join(proplist)
-            cache_key = f"{idx}_{action}"
-            v = None
-            if cache_key in self._generated_cache:
-                v = self._generated_cache[cache_key]
-            else:
-                v = self.parse_generated(idx, action)
-                # save result
-                self._generated_cache[cache_key] = v
-            properties[prop] = v
-
-        return properties
+        raise NotImplementedError
 
     def getitem(self, idx):
         idx = self.df.index.start + idx
-        query_set = []
+        blob = self.read_blob(idx)
+        generated = {}
 
-        # Set 0 adds the object if it is missing.
-        self.constraint_keyword = "if_not_found"
-        self.command = "Add" + self.entity
+        def generate(action):
+            if action not in generated:
+                if action == "blobsize":
+                    generated[action] = len(blob)
+                elif action == "blobsha1":
+                    generated[action] = hashlib.sha1(blob).hexdigest()
+                elif action == "insertdate":
+                    generated[action] = datetime.now().isoformat()
+                else:
+                    raise ValueError(f"Unknown generator {action!r}")
+            return generated[action]
 
         properties = self.parse_properties(idx)
-        constraints = self.parse_constraints(idx)
-        # we add generated prop, but do not test generated constraints, as they are used to differentiate between
-        # an existing entity.
-        gen_props = self.create_generated_props(idx)
-        properties.update(gen_props)
+        add_properties = properties.copy()
+        for prop, action in self.generated.items():
+            add_properties[prop] = generate(action)
+        identity = self.parse_constraints(idx)
+        entity_add = self._parsed_command(
+            "Add" + self.entity, constraints=identity, properties=add_properties)
 
-        entity_add = self._parsed_command(idx, None, constraints, properties)
-
-        # Set 1 updates metadata when the existing blob matches.
-        condition_add_failed = {"results": {0: {"status": ["==", 2]}}}
-        self.command = "Update" + self.entity
-        update_constraints = self.parse_constraints(idx)
-        search_constraints = self.parse_other_constraint(BlobNewestDataCSV.UPDATE_CONSTRAINT_PREFIX,
-                                                         self.filter_generated_constraints(), idx)
-        # we test generated constraints here as they will stop an update from happening.
-        generated_positive_constraints = self.create_generated_constraints(
-            idx, match=True)
-        update_constraints.update(search_constraints)
-        update_constraints.update(generated_positive_constraints)
-        properties = self.parse_properties(idx)
-        self.constraint_keyword = "constraints"
+        # A failed guard also produces an update count of zero. Keep the same
+        # guards on the delete so a stale row cannot replace a newer blob.
+        constraints = self._update_constraints(idx, identity)
+        entity_delete = self._parsed_command(
+            "Delete" + self.entity, constraints=constraints)
+        for prop in self.generated_checks:
+            constraints.setdefault(prop, []).extend(
+                ["==", add_properties[prop]])
         entity_update = self._parsed_command(
-            idx, None, update_constraints, properties)
+            "Update" + self.entity, constraints=constraints, properties=properties)
 
-        # Set 2 replaces the blob if the metadata update found no match.
-        condition_add_and_update_failed = {"results": {
-            0: {"status": ["==", 2]},  # exists
-            1: {"count": ["==", 0]},  # but didn't update.
-        }}
-
-        self.command = "Delete" + self.entity
-        entity_delete = self._parsed_command(idx, None, constraints, None)
-
-        query_set.append(entity_add)
-        query_set.append([condition_add_failed, entity_update])
-        query_set.append([condition_add_and_update_failed,
-                         [entity_delete, entity_add]])
+        exists = {"results": {0: {"status": ["==", 2]}}}
+        query_set = [entity_add, [exists, entity_update]]
+        blob_set = [[blob], []]
+        if self.generated_checks:
+            replace = {"results": {
+                0: {"status": ["==", 2]},
+                1: {"count": ["==", 0]},
+            }}
+            query_set.append([replace, [entity_delete, entity_add]])
+            blob_set.append([blob])
 
         if hasattr(self, "modify_item") and callable(self.modify_item):
             query_set = self.modify_item(query_set, idx)
 
-        blob = self.read_blob(idx)
-        # blobs , 1 for add set, 0 for update set, 1 for delete/add set
-        blob_set = [[blob], [], [blob]]
-
         return [[query_set], [blob_set]]
-
-    def validate(self):
-        self._setupkeys()
-        valid = True
-        if not self.use_dask:
-            if len(self.constraints_keys) < 1:
-                logger.error("Cannot add/update " +
-                             self.entity + "; no constraint keys")
-                valid = False
-            if valid and len(self.search_keys) < 1:
-                logger.error("Cannot update " + self.entity +
-                             "; no update constraint keys")
-                valid = False
-            if len(self.filter_generated_constraints()) < 1:
-                logger.error("Cannot differentiate update and reinsert for  " +
-                             self.__class__.__name__ + ": no generated constraints for blob comparison")
-                valid = False
-        return valid

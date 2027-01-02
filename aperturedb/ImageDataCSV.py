@@ -3,7 +3,7 @@ import boto3
 import cv2
 
 from aperturedb import CSVParser
-from aperturedb.EntityUpdateDataCSV import SingleEntityUpdateDataCSV
+from aperturedb.EntityUpdateDataCSV import ConditionalUpdateCSV
 from aperturedb.BlobNewestDataCSV import BlobNewestDataCSV
 from aperturedb.SparseAddingDataCSV import SparseAddingDataCSV
 from aperturedb.Sources import Sources
@@ -24,20 +24,28 @@ IMG_FORMAT = "format"
 class ImageDataProcessor():
     """
     **Processing for Image data, used when loading images**
+
+    Set ``blobs_relative_to_csv=True`` to resolve local filenames relative to
+    the CSV directory. URLs always pass directly to their source loader.
     """
 
     def __init__(self, check_image, n_download_retries):
-        self.loaders = [self.load_image, self.load_url,
-                        self.load_s3_url, self.load_gs_url]
-        self.source_types = [HEADER_PATH,
-                             HEADER_URL, HEADER_S3_URL, HEADER_GS_URL]
-
+        self.source_loader = {
+            HEADER_PATH: self.load_image,
+            HEADER_URL: self.load_url,
+            HEADER_S3_URL: self.load_s3_url,
+            HEADER_GS_URL: self.load_gs_url,
+        }
         self.check_image = check_image
         self.n_download_retries = n_download_retries
 
     def set_processor(self, use_dask: bool, source_type):
+        if source_type not in self.source_loader:
+            allowed = ", ".join(self.source_loader)
+            raise ValueError(
+                f"Error with CSV file field: {source_type}. Allowed values: {allowed}")
         self.source_type = source_type
-        if use_dask == False and self.source_type == HEADER_S3_URL:
+        if not use_dask and self.source_type == HEADER_S3_URL:
             # The connections by boto3 cause ResourceWarning. Known
             # issue: https://github.com/boto/boto3/issues/454
             s3_client = boto3.client('s3')
@@ -46,6 +54,20 @@ class ImageDataProcessor():
                 s3_client=s3_client)
         else:
             self.sources = Sources(self.n_download_retries)
+
+    def _setup_conditional_images(self):
+        self.set_processor(self.use_dask, self.header[0])
+        self.props_keys = [key for key in self.props_keys
+                           if key not in (IMG_FORMAT, HEADER_PATH)]
+
+    def _read_image(self, row):
+        source = self.df.loc[row, self.source_type]
+        if self.source_type == HEADER_PATH and self.blobs_relative_to_csv:
+            source = os.path.join(self.relative_path_prefix, source)
+        ok, image = self.source_loader[self.source_type](source)
+        if not ok:
+            raise ValueError(f"Error loading image: {source}")
+        return image
 
     def get_indices(self):
         return self._media_indices("Image")
@@ -173,74 +195,33 @@ class ImageDataCSV(CSVParser.CSVParser, ImageDataProcessor):
         ImageDataProcessor.__init__(
             self, check_image, n_download_retries)
         CSVParser.CSVParser.__init__(self, filename, **kwargs)
-        self._csv_options.update(
-            check_image=check_image, n_download_retries=n_download_retries)
-
-        source_type = self.header[0]
-        self.set_processor(self.use_dask, source_type)
-
-        self.format_given = IMG_FORMAT in self.header
-        self.props_keys = [x for x in self.header[1:]
-                           if not x.startswith(CSVParser.CONSTRAINTS_PREFIX)]
-        self.props_keys = [
-            x for x in self.props_keys if x != IMG_FORMAT]
-        self.constraints_keys = [x for x in self.header[1:]
-                                 if x.startswith(CSVParser.CONSTRAINTS_PREFIX)]
-
-        if self.source_type not in self.source_types:
-            logger.error("Source not recognized: " + self.source_type)
-            raise Exception("Error loading image: " + filename)
-        self.source_loader = {
-            st: sl for st, sl in zip(self.source_types, self.loaders)
-        }
-
-        self.relative_path_prefix = os.path.dirname(self.filename) \
-            if self.source_type == HEADER_PATH and self.blobs_relative_to_csv else ""
-
+        self.set_processor(self.use_dask, self.header[0])
         self.command = "AddImage"
 
     def getitem(self, idx):
         idx = self.df.index.start + idx
 
-        image_path = os.path.join(
-            self.relative_path_prefix, self.df.loc[idx, self.source_type])
-        img_ok, img = self.source_loader[self.source_type](image_path)
-
-        if not img_ok:
-            logger.error("Error loading image: " + image_path)
-            raise Exception("Error loading image: " + image_path)
-
-        q = []
-        blobs = []
+        img = self._read_image(idx)
         custom_fields = {}
         if self.format_given:
             custom_fields["format"] = self.df.loc[idx, IMG_FORMAT]
         ai = self._basic_command(idx, custom_fields)
-        # Each getitem query should be properly defined with a ref.
-        # A ref shouldb be added to each of the commands from getitem implementation.
-        # This is because a transformer or ref updater in the PQ
-        # will need to know which command to update.
+        # Transformers use the reference to identify the image command.
         ai[self.command]["_ref"] = 1
-        blobs.append(img)
-        q.append(ai)
-
-        return q, blobs
+        return [ai], [img]
 
     def get_indices(self):
         return self._media_indices("Image")
 
     def validate(self):
-
-        self.header = list(self.df.columns.values)
-
-        if self.header[0] not in self.source_types:
-            field = self.header[0]
-            allowed = ", ".join(self.source_types)
-            raise Exception(
-                f"Error with CSV file field: {field}. Allowed values: {allowed}")
+        self.format_given = IMG_FORMAT in self.header
+        self.props_keys = [key for key in self.header[1:]
+                           if key != IMG_FORMAT and not key.startswith(CSVParser.CONSTRAINTS_PREFIX)]
+        self.constraints_keys = [key for key in self.header[1:]
+                                 if key.startswith(CSVParser.CONSTRAINTS_PREFIX)]
 
 
-class ImageUpdateDataCSV(SingleEntityUpdateDataCSV, ImageDataProcessor):
+class ImageUpdateDataCSV(ConditionalUpdateCSV, ImageDataProcessor):
     """
     **ApertureDB Image CSV Parser for Adding an Image and updating the properties on the image.**
     Usage is in EntityUpdateDataCSV.
@@ -253,46 +234,16 @@ class ImageUpdateDataCSV(SingleEntityUpdateDataCSV, ImageDataProcessor):
     def __init__(self, filename: str, check_image: bool = True, n_download_retries: int = 3, **kwargs):
         ImageDataProcessor.__init__(
             self, check_image, n_download_retries)
-        SingleEntityUpdateDataCSV.__init__(
-            self, "Image", filename, **kwargs)
+        self.entity = "Image"
+        ConditionalUpdateCSV.__init__(self, filename, **kwargs)
 
-        source_type = self.header[0]
-        self.set_processor(self.use_dask, source_type)
-
-        self.format_given = IMG_FORMAT in self.header
-        self.props_keys = list(filter(lambda prop: prop not in [
-                               IMG_FORMAT, "filename"], self.props_keys))
-        if self.source_type not in self.source_types:
-            logger.error("Source not recognized: " + self.source_type)
-            raise Exception("Error loading image: " + filename)
-        self.source_loader = {
-            st: sl for st, sl in zip(self.source_types, self.loaders)
-        }
+        self._setup_conditional_images()
 
     def getitem(self, idx):
-        blob_set = []
-        [query_set, empty_blobs] = super().getitem(idx)
-
-        image_path = os.path.join(
-            self.relative_path_prefix, self.df.loc[idx, self.source_type])
-        img_ok, img = self.source_loader[self.source_type](image_path)
-        if not img_ok:
-            logger.error("Error loading image: " + image_path)
-            raise Exception("Error loading image: " + image_path)
-        # element has 2 queries, each with 1 blob.
-        blob_set = [[img], []]
-        # must wrap the blob return for this item in a list
+        query_set, _ = super().getitem(idx)
+        image = self._read_image(self.df.index.start + idx)
+        blob_set = [[image], []]
         return [query_set, [blob_set]]
-
-    def validate(self):
-
-        self.header = list(self.df.columns.values)
-
-        if self.header[0] not in self.source_types:
-            raise Exception(
-                f"Error with CSV file field: {self.header[0]}. Must be first field")
-        else:
-            SingleEntityUpdateDataCSV.validate(self)
 
 
 class ImageForceNewestDataCSV(BlobNewestDataCSV, ImageDataProcessor):
@@ -307,29 +258,10 @@ class ImageForceNewestDataCSV(BlobNewestDataCSV, ImageDataProcessor):
         BlobNewestDataCSV.__init__(
             self, "Image", filename, **kwargs)
 
-        source_type = self.header[0]
-        self.set_processor(self.use_dask, source_type)
-
-        self.format_given = IMG_FORMAT in self.header
-        self.props_keys = list(filter(lambda prop: prop not in [
-                               IMG_FORMAT, "filename"], self.props_keys))
-        if self.source_type not in self.source_types:
-            logger.error("Source not recognized: " + self.source_type)
-            raise Exception("Error loading image: " + filename)
-        self.source_loader = {
-            st: sl for st, sl in zip(self.source_types, self.loaders)
-        }
+        self._setup_conditional_images()
 
     def read_blob(self, idx):
-        relative_path_prefix = os.path.dirname(self.filename) \
-            if self.source_type == HEADER_PATH else ""
-        image_path = os.path.join(
-            relative_path_prefix, self.df.loc[idx, self.source_type])
-        img_ok, img = self.source_loader[self.source_type](image_path)
-        if not img_ok:
-            logger.error("Error loading image: " + image_path)
-            raise Exception("Error loading image: " + image_path)
-        return img
+        return self._read_image(idx)
 
 
 class ImageSparseAddDataCSV(SparseAddingDataCSV, ImageDataProcessor):
@@ -362,31 +294,10 @@ class ImageSparseAddDataCSV(SparseAddingDataCSV, ImageDataProcessor):
         ImageDataProcessor.__init__(
             self, check_image, n_download_retries)
         SparseAddingDataCSV.__init__(self, "Image", filename, **kwargs)
-        source_type = self.header[0]
-        self.set_processor(self.use_dask, source_type)
-
-        self.format_given = IMG_FORMAT in self.header
-        self.props_keys = list(filter(lambda prop: prop not in [
-                               IMG_FORMAT, "filename"], self.props_keys))
-        if self.source_type not in self.source_types:
-            logger.error("Source not recognized: " + self.source_type)
-            raise Exception("Error loading image: " + filename)
-        self.source_loader = {
-            st: sl for st, sl in zip(self.source_types, self.loaders)
-        }
+        self._setup_conditional_images()
 
     def getitem(self, idx):
-        blob_set = []
-        [query_set, empty_blobs] = super().getitem(idx)
-
-        image_path = os.path.join(
-            self.relative_path_prefix, self.df.loc[idx, self.source_type])
-        img_ok, img = self.source_loader[self.source_type](image_path)
-
-        if not img_ok:
-            logger.error("Error loading image: " + image_path)
-            raise Exception("Error loading image: " + image_path)
-        # element has 2 queries, only second has blob
-        blob_set = [[], [img]]
-        # must wrap the blob return for this item in a list
+        query_set, _ = super().getitem(idx)
+        image = self._read_image(self.df.index.start + idx)
+        blob_set = [[], [image]]
         return [query_set, [blob_set]]

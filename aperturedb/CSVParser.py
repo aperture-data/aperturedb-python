@@ -6,7 +6,6 @@ from aperturedb.Constraints import to_expression
 from dask import dataframe
 import os
 import multiprocessing as mp
-import re
 
 
 logger = logging.getLogger(__name__)
@@ -39,6 +38,9 @@ class CSVParser(Subscriptable):
     on errors in response_handlers, so the default behavior is to log the error and continue.
     If you want to break on errors, set strict_response_validation to True.
 
+    Use ``date:published`` to store a date and ``constraint_date:published``
+    to compare that property with a date when checking for an existing row.
+
     Media loaders require an explicit ``class_name="Assets"``.
     Descriptor CSV rows use their ``set`` column as the descriptor class.
     """
@@ -50,7 +52,6 @@ class CSVParser(Subscriptable):
 
         self.filename = filename
         self.strict_response_validation = strict_response_validation
-        self.constraint_keyword = "if_not_found"
         self.class_name = kwargs.get("class_name")
         self.image_class = kwargs.get("image_class")
         self._csv_options = {key: value for key, value in kwargs.items()
@@ -153,64 +154,28 @@ class CSVParser(Subscriptable):
     def _row_constraints(self, get_value):
         constraints = {}
         for key in self.constraints_keys:
-            value = get_value(key)
-            prop, _ = self._parse_prop(key, value)
-            constraints[prop] = ["==", value]
+            prop, value = self._parse_prop(key, get_value(key))
+            constraints.setdefault(prop, []).extend(["==", value])
         return constraints
 
-    def parse_other_constraint(self, constraint_name, keys, idx):
-
-        other_constraints = {}
-        if len(keys) > 0:
-            for key in keys:
-                res = re.search(f"^{constraint_name}_date(>|<)?:", key)
-                if res is not None:
-                    prop = key[len(res.group(0)):]  # remove prefix
-                    sort = res.group(0)[-2:][:1]  # get character before :
-
-                    if sort != ">" and sort != "<":
-                        sort = "=="
-                    other_constraints[prop] = [
-                        sort, {"_date": self.df.loc[idx, key]}]
-                else:
-                    prop = key[len(constraint_name):]  # remove "prefix
-                    op = "=="
-                    if prop[0] in [">", "<", "!"]:
-                        op = prop[0]
-                        prop = str(prop[1:])
-
-                    value = self.df.loc[idx, key]
-                    other_constraints[prop] = [op, value]
-
-        return other_constraints
-
-    def _parsed_command(self, idx, custom_fields: dict = None, constraints: dict = None, properties: dict = None):
-        if custom_fields == None:
-            custom_fields = {}
-        else:
-            custom_fields = dict(custom_fields)
+    def _parsed_command(self, command, custom_fields=None, constraints=None, properties=None):
+        fields = dict(custom_fields) if custom_fields else {}
         operation = next((value for value in ("Add", "Find", "Update", "Delete")
-                          if self.command.startswith(value)), None)
-        object_type = self.command[len(operation):] if operation else None
+                          if command.startswith(value)), None)
+        object_type = command[len(operation):] if operation else None
         if object_type in {"Image", "Video", "Blob", "Frame", "Clip", "BoundingBox", "Polygon"}:
-            custom_fields["class" if operation ==
-                          "Add" else "with_class"] = self._media_class(object_type)
-        query = {
-            self.command: custom_fields
-        }
+            selector = "class" if operation == "Add" else "with_class"
+            fields[selector] = self._media_class(object_type)
         if properties:
-            query[self.command][PROPERTIES] = properties
-
+            fields[PROPERTIES] = properties
         if constraints:
-            query[self.command][self.constraint_keyword] = to_expression(
-                constraints)
-
-        return query
+            keyword = "if_not_found" if operation == "Add" else CONSTRAINTS
+            fields[keyword] = to_expression(constraints)
+        return {command: fields}
 
     def _basic_command(self, idx, custom_fields: dict = None):
-        properties = self.parse_properties(idx)
-        constraints = self.parse_constraints(idx)
-        return self._parsed_command(idx, custom_fields, constraints, properties)
+        return self._parsed_command(self.command, custom_fields, self.parse_constraints(idx),
+                                    self.parse_properties(idx))
 
     def validate(self):
 

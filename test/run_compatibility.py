@@ -37,6 +37,9 @@ TEST_FILES = [
     "test_Data.py::TestEntityLoader::test_updateif_fails",
     "test_Data.py::TestEntityLoader::test_updateif_passes",
     "test_Data.py::TestEntityLoader::test_updateif_partial_age",
+    "test_Data.py::TestEntityLoader::test_updateif_preserves_identity",
+    "test_Data.py::TestEntityLoader::test_date_identity_reingestion",
+    "test_Data.py::TestEntityLoader::test_conditional_blob_replacement",
 ]
 
 

@@ -2,7 +2,11 @@ import pytest
 import pandas as pd
 import os.path as osp
 from aperturedb.BlobDataCSV import BlobDataCSV
+from aperturedb.EntityDataCSV import EntityDataCSV
+from aperturedb.EntityUpdateDataCSV import SingleEntityUpdateDataCSV
+from aperturedb.ImageDataCSV import ImageForceNewestDataCSV
 from aperturedb.ParallelLoader import ParallelLoader
+from aperturedb.ParallelQuerySet import ParallelQuerySet
 from aperturedb.Query import Query
 from aperturedb.Entities import Entities
 from aperturedb.Constraints import Constraints
@@ -118,6 +122,74 @@ class TestEntityLoader():
             in_csv_file="./input/bboxes-constraints.adb.csv")
         self.assertEqual(3, len(boxes))
         self.assertEqual(1, utils.count_bboxes())
+
+    def test_updateif_preserves_identity(self, db, tmp_path):
+        db.query([{"AddEntity": {"class": "Edition", "properties": {
+            "isbn": 77, "edition": edition, "label": "original"}}}
+            for edition in (2, 3, 4)])
+        assert db.last_query_ok()
+        path = tmp_path / "editions.csv"
+        path.write_text("EntityClass,isbn,edition,label,constraint_isbn,"
+                        "constraint_edition,updateif_<edition,updateif_!label\n"
+                        "Edition,77,3,changed,77,3,4,changed\n")
+        rows = SingleEntityUpdateDataCSV("Edition", str(path))
+        loader = ParallelQuerySet(db)
+        loader.query(rows, batchsize=1, numthreads=1)
+        assert loader.error_counter == 0
+        result, _ = db.query([{"FindEntity": {
+            "with_class": "Edition", "sort": "edition",
+            "results": {"list": ["edition", "label"]}}}])
+        assert db.last_query_ok()
+        editions = result[0]["FindEntity"]["entities"]
+        assert [(row["edition"], row["label"]) for row in editions] == [
+            (2, "original"), (3, "changed"), (4, "original")]
+
+    def test_date_identity_reingestion(self, db, utils, tmp_path):
+        path = tmp_path / "books.csv"
+        path.write_text("EntityClass,date:published,constraint_date:published\n"
+                        "Book,2026-10-23,2026-10-23\n")
+        rows = EntityDataCSV(str(path))
+        loader = ParallelLoader(db)
+        for existing in (0, 1):
+            loader.ingest(rows, batchsize=1, numthreads=1)
+            assert loader.error_counter == 0
+            assert loader.get_objects_existed() == existing
+        assert utils.count_entities("Book") == 1
+
+    def test_conditional_blob_replacement(self, db, tmp_path):
+        from io import BytesIO
+        from PIL import Image
+
+        path = tmp_path / "images.csv"
+        identities = []
+        for version, side, expected_version, expected_side in [
+                (2, 20, 2, 20),  # Insert.
+                (1, 32, 2, 20),  # Stale version with different content.
+                (3, 48, 3, 48),  # New version with different content.
+                (4, 48, 4, 48)]:  # New metadata, same content.
+            Image.new("RGB", (side, side), "red").save(tmp_path / "image.png")
+            path.write_text("filename,id,version_id,constraint_id,updateif_<version_id,"
+                            "gen_blobsha1_sha,updateif_blobsha1_sha\n"
+                            f"image.png,7,{version},7,{version},,\n")
+            rows = ImageForceNewestDataCSV(
+                str(path), class_name="Photos", blobs_relative_to_csv=True)
+            loader = ParallelQuerySet(db)
+            loader.query(rows, batchsize=1, numthreads=1)
+            assert loader.error_counter == 0
+            result, images = db.query([{"FindImage": {
+                "with_class": "Photos", "blobs": True,
+                "results": {"list": ["version_id", "_uniqueid"]}}}])
+            assert db.last_query_ok()
+            entity, = result[0]["FindImage"]["entities"]
+            identities.append(entity["_uniqueid"])
+            assert entity["version_id"] == expected_version
+            image, = images
+            with Image.open(BytesIO(image)) as stored:
+                assert stored.size == (expected_side, expected_side)
+        original, stale, replaced, metadata = identities
+        assert original == stale
+        assert replaced != original
+        assert metadata == replaced
 
     def test_updateif_fails(self, db, utils, modify_data_from_csv):
         self.assertTrue(utils.remove_all_indexes())

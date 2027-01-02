@@ -168,22 +168,18 @@ def insert_data_from_csv(db, request):
     return insert_data_from_csv
 
 
-class UpdatePersonEntityDataCSV(SingleEntityUpdateDataCSV):
-    def __init__(self, filename, **kwargs):
-        super().__init__("Person", filename, **kwargs)
-
-
 @pytest.fixture()
 def modify_data_from_csv(db, request):
     def modify_data_from_csv(in_csv_file, rec_count=-1):
         if rec_count > 0 and rec_count < 80:
             request.param = False
             print("Not enough records to test parallel loader. Using serial loader.")
+        update_person = partial(SingleEntityUpdateDataCSV, "Person")
         file_data_pair = {
-            "./input/persons-update.adb.csv": UpdatePersonEntityDataCSV,
-            "./input/persons-update-oldversion.adb.csv": UpdatePersonEntityDataCSV,
-            "./input/persons-update-newversion.adb.csv": UpdatePersonEntityDataCSV,
-            "./input/persons-update-olderage.adb.csv": UpdatePersonEntityDataCSV,
+            "./input/persons-update.adb.csv": update_person,
+            "./input/persons-update-oldversion.adb.csv": update_person,
+            "./input/persons-update-newversion.adb.csv": update_person,
+            "./input/persons-update-olderage.adb.csv": update_person,
             "./input/images_updateif_baseload.adb.csv": ImageUpdateDataCSV,
             "./input/images_updateif_mixednew.adb.csv": ImageUpdateDataCSV,
             "./input/images_updateif_fail_baseload.adb.csv": ImageUpdateDataCSV,

@@ -94,7 +94,7 @@ class EntityDataCSV(CSVParser.CSVParser):
         for idx, values in zip(frame.index, frame.itertuples(index=False, name=None)):
             row = dict(zip(columns, values))
             query = self._parsed_command(
-                idx, {"class": row[ENTITY_CLASS]},
+                self.command, {"class": row[ENTITY_CLASS]},
                 properties=self._row_properties(row.__getitem__),
                 constraints=self._row_constraints(row.__getitem__))
             batch.append(([query], []))
@@ -148,7 +148,6 @@ class EntityDeleteDataCSV(CSVParser.CSVParser):
     def __init__(self, entity_class, filename, df=None, use_dask=False, **kwargs):
         super().__init__(filename, df=df, use_dask=use_dask, **kwargs)
         self.command = "Delete" + entity_class
-        self.constraint_keyword = "constraints"
         if not use_dask:
             self.constraints_keys = [x for x in self.header[0:]]
             self.props_keys = []

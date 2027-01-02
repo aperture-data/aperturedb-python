@@ -1,147 +1,103 @@
 from aperturedb import CSVParser
-import logging
-
-logger = logging.getLogger(__name__)
-# we need to update conditionally; if_not_found only works for add.
-# additionally there are two metrics in use: selection critera
-# and update critera.
-# find_<prop> is the column form to bind
 
 
-class SingleEntityUpdateDataCSV(CSVParser.CSVParser):
+class ConditionalUpdateCSV(CSVParser.CSVParser):
+    """Build conditional commands for a fixed object type or application class."""
+    UPDATE_CONSTRAINT_PREFIX = "updateif_"
+    entity_selection = None
+
+    def validate(self):
+        self.props_keys = []
+        self.constraints_keys = []
+        self.search_keys = []
+        for key in self.header[1:]:
+            if key.startswith(CSVParser.CONSTRAINTS_PREFIX):
+                self.constraints_keys.append(key)
+            elif key.startswith(self.UPDATE_CONSTRAINT_PREFIX):
+                self.search_keys.append(self._update_key(key))
+            elif key.startswith(("updateif<", "updateif>", "updateif!", "updateif=")):
+                raise ValueError(
+                    f"Invalid update column {key!r}. Put the operator after updateif_")
+            else:
+                self.props_keys.append(key)
+        if not self.constraints_keys or not self.search_keys:
+            raise ValueError(
+                "Conditional updates require both constraint_ and updateif_ columns")
+        return True
+
+    def _update_key(self, key):
+        column = key.removeprefix(self.UPDATE_CONSTRAINT_PREFIX)
+        operators = {"<": "<", ">": ">", "!": "!="}
+        op = operators.get(column[:1], "==")
+        if op != "==":
+            column = column[1:]
+        prop = column.removeprefix(CSVParser.DATE_PREFIX)
+        if not prop or any(char in prop for char in "<>!="):
+            raise ValueError(f"Invalid update column {key!r}")
+        return key, column, op
+
+    def _update_constraints(self, idx, identity):
+        # A property can have multiple comparisons, including an identity match.
+        constraints = {key: list(ops) for key, ops in identity.items()}
+        for key, column, op in self.search_keys:
+            prop, value = self._parse_prop(column, self.df.loc[idx, key])
+            constraints.setdefault(prop, []).extend([op, value])
+        return constraints
+
+    def getitem(self, idx):
+        idx = self.df.index.start + idx
+        properties = self.parse_properties(idx)
+        identity = self.parse_constraints(idx)
+        selector = {} if self.entity_selection is None else {
+            "class": self.entity_selection}
+        entity_add = self._parsed_command(
+            "Add" + self.entity, selector, identity, properties)
+        condition_add_failed = {"results": {0: {"status": ["==", 2]}}}
+        selector = {} if self.entity_selection is None else {
+            "with_class": self.entity_selection}
+        entity_update = self._parsed_command(
+            "Update" + self.entity, selector, self._update_constraints(idx, identity), properties)
+        query_set = [entity_add, [condition_add_failed, entity_update]]
+
+        if hasattr(self, "modify_item") and callable(self.modify_item):
+            query_set = self.modify_item(query_set, idx)
+
+        return [query_set], []
+
+
+class SingleEntityUpdateDataCSV(ConditionalUpdateCSV):
     """
-    **ApertureDB General CSV Parser for Adding and Updating Properties in an Entity**
+    Insert missing entities and update existing entities conditionally.
 
+    The ``constraint_`` columns identify an entity. Every identity condition
+    and every ``updateif_`` condition must hold for an update, even when
+    several conditions refer to the same property. The comparison is from
+    the stored value to the CSV value.
 
-      Update an Entity to the data in the CSV
-      What this means is:
-      - If it doesn't exist, add it.
-      - If it exists, update the properties.
-
-
-
-       This class utilizes 2 conditionals
-       - normal constraint_ to select the element
-       - a series of updateif_ to determine if an update is necessary
-
-       Conditionals:
-         ```updateif>_prop``` : updates if the database value greater than csv value
-         ```updateif<_prop``` : updates if the database value less than csv value
-         ```updateif!_prop``` : updates if the database value is not equal to csv value
-
-    !!! note
-        Is backed by a CSV file with the following columns (format optional):
-
-            ``filename``, ``PROP_NAME_1``, ... ``PROP_NAME_N``, ``constraint_PROP1``, ``format``
-
-            OR
-
-            ``url``, ``PROP_NAME_1``, ... ``PROP_NAME_N``, ``constraint_PROP1``, ``format``
-
-            OR
-
-            ``s3_url``, ``PROP_NAME_1``, ... ``PROP_NAME_N``, ``constraint_PROP1``, ``format``
-
-            OR
-
-            ``gs_url``, ``PROP_NAME_1``, ... ``PROP_NAME_N``, ``constraint_PROP1``, ``format``
-            ..
+    - ``updateif_version`` requires equality.
+    - ``updateif_<version`` requires a smaller stored value.
+    - ``updateif_>version`` requires a larger stored value.
+    - ``updateif_!version`` requires a different stored value.
+    - ``updateif_<date:published`` requires an earlier stored date.
 
     Example CSV file::
 
-        filename,id,label,constraint_id,format,dataset_ver,updateif>_dataset_ver,gen_blobsha1_sha
-        /home/user/file1.jpg,321423532,dog,321423532,jpg,2,2,
-        /home/user/file2.jpg,42342522,cat,42342522,png,2,2,
-        ...
+        EntityClass,id,name,version,constraint_id,updateif_<version
+        Product,7,Camera,3,7,3
 
     Example usage:
 
     ```python
-        data = ImageForceNewestDataCSV("/path/to/ImageData.csv")
-        loader = ParallelLoader(client)
-        loader.ingest(data)
+        data = SingleEntityUpdateDataCSV("Product", "/path/to/products.csv")
+        ParallelQuerySet(client).query(data)
     ```
-
-
-    !!! info
-        In the above example, the constraint_id ensures that an Image with the specified
-        id would be only inserted if it does not already exist in the database.
     """
-    UPDATE_CONSTRAINT_PREFIX = "updateif_"
 
     def __init__(self, entity_class: str, filename: str, **kwargs):
-
         if entity_class in ("Image", "Video", "Blob", "BoundingBox", "Connection", "Polygon", "Descriptor", "DescriptorSet", "Frame"):
             self.entity = entity_class
             self.entity_selection = None
         else:
             self.entity = "Entity"
             self.entity_selection = entity_class
-        self.keys_set = False
-        super().__init__(filename, **kwargs)
-        self._setupkeys()
-
-    def _setupkeys(self):
-        if not self.keys_set:
-            self.keys_set = True
-            self.props_keys = [x for x in self.header[1:]
-                               if not (x.startswith(CSVParser.CONSTRAINTS_PREFIX)
-                                       or x.startswith(SingleEntityUpdateDataCSV.UPDATE_CONSTRAINT_PREFIX))]
-            self.constraints_keys = [x for x in self.header[1:]
-                                     if x.startswith(CSVParser.CONSTRAINTS_PREFIX)]
-            self.search_keys = [x for x in self.header[1:]
-                                if x.startswith(SingleEntityUpdateDataCSV.UPDATE_CONSTRAINT_PREFIX)]
-
-    def getitem(self, idx):
-        idx = self.df.index.start + idx
-        query_set = []
-
-        self.constraint_keyword = "if_not_found"
-        self.command = "Add" + self.entity
-        selector = {} if self.entity_selection is None else {
-            "class": self.entity_selection}
-        entity_add = self._basic_command(idx, custom_fields=selector)
-        condition_add_failed = {"results": {0: {"status": ["==", 2]}}}
-        self.command = "Update" + self.entity
-        update_constraints = self.parse_constraints(idx)
-        search_constraints = self.parse_other_constraint(
-            SingleEntityUpdateDataCSV.UPDATE_CONSTRAINT_PREFIX, self.search_keys, idx)
-        update_constraints.update(search_constraints)
-        properties = self.parse_properties(idx)
-        self.constraint_keyword = "constraints"
-        selector = {} if self.entity_selection is None else {
-            "with_class": self.entity_selection}
-        entity_update = self._parsed_command(
-            idx, selector, update_constraints, properties)
-        query_set.append(entity_add)
-        query_set.append([condition_add_failed, entity_update])
-
-        if hasattr(self, "modify_item") and callable(self.modify_item):
-            query_set = self.modify_item(query_set, idx)
-
-#        raise Exception("State = " +str(query_set))
-        return [query_set], []
-
-    def validate(self):
-        self._setupkeys()
-        valid = True
-        if not self.use_dask:
-            if len(self.constraints_keys) < 1:
-                logger.error("Cannot add/update " +
-                             self.entity + "; no constraint keys")
-                valid = False
-            if valid and len(self.search_keys) < 1:
-                logger.error("Cannot update " + self.entity +
-                             "; no update constraint keys")
-                valid = False
-        return valid
-
-
-class EntityUpdatDataCSV(SingleEntityUpdateDataCSV):
-    def __init__(self, entity_type, filename, df=None, use_dask=False):
-        super().__init__("Entity", filename, df, use_dask)
-        self.entity_type = entity_type
-
-    def modify_item(self, query_set, idx):
-        query_set[0]["AddEntity"]["class"] = self.entity_type
-        return query_set
+        super().__init__(filename, entity_class=entity_class, **kwargs)
