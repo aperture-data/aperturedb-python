@@ -97,7 +97,8 @@ def test_configuration_repr():
 @pytest.mark.parametrize("token,lifetime", [("adbs_signed", None), ("adbp_personal", 60)])
 def test_token_only_json_and_saved_profile(monkeypatch, tmp_path, token, lifetime):
     profile = {"host": "example.test", "token": token, "use_rest": True,
-               "verify_hostname": False, "token_lifetime": lifetime}
+               "verify_hostname": False, "token_lifetime": lifetime,
+               "query_timeout": 60}
     monkeypatch.delenv("APERTUREDB_KEY", raising=False)
     monkeypatch.setattr(CommonLibrary, "_get_colab_secret", lambda _: None)
     monkeypatch.setenv("APERTUREDB_JSON", json.dumps(profile))
@@ -114,6 +115,7 @@ def test_token_only_json_and_saved_profile(monkeypatch, tmp_path, token, lifetim
         assert active == "saved"
         assert profiles[active].token == token
         assert profiles[active].token_lifetime == lifetime
+        assert profiles[active].query_timeout == 60
         assert profiles[active].verify_hostname is False
     finally:
         client.close()

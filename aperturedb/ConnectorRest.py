@@ -26,7 +26,10 @@
 #
 from __future__ import annotations
 from dataclasses import replace
+import time
+
 import requests
+from urllib3.util import Timeout
 
 from typing import Optional
 
@@ -51,6 +54,7 @@ class ConnectorRest(Connector):
         key (str): Aperture Key, configuration as a deflated compressed string
         token_lifetime (int): Seconds each token from a password or personal-token login stays
             valid; see `Connector`.
+        query_timeout (float): Seconds each query may take; see `Connector`.
     """
 
     def __init__(self, host="localhost", port=None,
@@ -59,7 +63,8 @@ class ConnectorRest(Connector):
                  config: Optional[Configuration] = None,
                  key: Optional[str] = None,
                  authenticate: bool = True,
-                 token_lifetime: Optional[int] = None):
+                 token_lifetime: Optional[int] = None,
+                 query_timeout: Optional[float] = None):
         self.use_keepalive = False
         if port is None:
             port = Configuration.config_default_port(
@@ -77,7 +82,8 @@ class ConnectorRest(Connector):
             authenticate=authenticate,
             config=config,
             key=key,
-            token_lifetime=token_lifetime)
+            token_lifetime=token_lifetime,
+            query_timeout=query_timeout)
 
         self.config = replace(self.config, use_rest=True)
 
@@ -85,14 +91,14 @@ class ConnectorRest(Connector):
         self.url = ('https' if self.use_ssl else 'http') + \
             '://' + self.host + ':' + str(self.port) + '/api/'
 
-    def close(self):
+    def _close_transport(self):
         if hasattr(self, 'http_session') and self.http_session is not None:
             self.http_session.close()
             self.http_session = None
-        super().close()
+        super()._close_transport()
 
-    def _post(self, query_str, blobs):
-        body = RequestBody(query_str, blobs, self._message_limit())
+    def _post(self, query_str, blobs, deadline=None):
+        body = RequestBody(query_str, blobs, self._message_limit(), deadline)
         headers = {"Content-Type": "application/json",
                    "ApertureDB-Version": str(PROTOCOL_VERSION),
                    "ApertureDB-Array-Size": str(len(body.array)),
@@ -103,9 +109,11 @@ class ConnectorRest(Connector):
         return self.http_session.post(
             self.url, headers=headers, data=body, stream=True,
             allow_redirects=False,
+            timeout=None if deadline is None else Timeout(
+                total=deadline.remaining()),
             verify=(self.config.ca_cert or True) if self.use_ssl and self.config.verify_hostname else False)
 
-    def _read_http_response(self, response, release):
+    def _read_http_response(self, response, release, deadline=None, started=None):
         def finished(success):
             try:
                 response.close()
@@ -115,12 +123,14 @@ class ConnectorRest(Connector):
             else:
                 release(success)
 
-        return http_response(response, self._message_limit(), finished)
+        return http_response(response, self._message_limit(), finished, deadline, started)
 
     def _start_query_response(self, query_str, blobs, release):
-        response = self._post(query_str, blobs)
+        deadline, started = self._deadline, time.monotonic()
+        response = self._post(query_str, blobs, deadline)
         try:
-            return self._read_http_response(response, release)
+            return self._read_http_response(
+                response, release, deadline, started)
         except BaseException:
             response.close()
             raise

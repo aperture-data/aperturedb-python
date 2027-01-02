@@ -44,12 +44,13 @@ from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 
 from aperturedb._query_wire import (
-    BufferedInput, ProtocolError, QueryResponse, PROTOCOL_VERSION, PREFIX, MAX_HEADER,
+    BufferedInput, Deadline, ProtocolError, QueryResponse, PROTOCOL_VERSION, PREFIX, MAX_HEADER,
     RequestBody, native_response)
 from aperturedb.Configuration import Configuration, PERSONAL_TOKEN_PREFIX
 from aperturedb.LoggingUtils import censor_tokens
 from aperturedb.types import InputBlobs, OutputBlobs, QueryResults
-from aperturedb.QueryError import IncompleteBlobError, QueryError, QueryInput, command_result, is_error_status
+from aperturedb.QueryError import (
+    IncompleteBlobError, QueryError, QueryInput, QueryTimeoutError, command_result, is_error_status)
 
 logger = logging.getLogger(__name__)
 
@@ -130,11 +131,15 @@ class Connector(object):
         token_lifetime (int): Seconds each token from a password or personal-token login stays
             valid. When unset, tokens never expire. The SDK logs in again
             shortly before the token expires, or when the server rejects it.
+        query_timeout (float): Seconds each query may take, including connecting and
+            logging in. A query that takes longer raises `QueryTimeoutError`.
+            DNS lookups and blocking HTTP operations can delay the exception.
+            When unset or 0, queries have no time limit.
 
     The Configuration class options:
     host,port,user,password,token,use_ssl,use_keepalive,retry_interval_seconds,retrun_max_attempts
     are all ignored in the initializer if a config or key is passed in.
-    token_lifetime, when given, overrides the value of a config or key.
+    token_lifetime and query_timeout, when given, override the value of a config or key.
 
     If a key is passed in, it is chosen over a config.
 
@@ -156,7 +161,8 @@ class Connector(object):
                  config: Optional[Configuration] = None,
                  key: Optional[str] = None,
                  connect: bool = False,
-                 token_lifetime: Optional[int] = None):
+                 token_lifetime: Optional[int] = None,
+                 query_timeout: Optional[float] = None):
         """
         Constructor for the Connector class.
         """
@@ -190,6 +196,8 @@ class Connector(object):
         if token_lifetime is not None:
             # Keys never store a lifetime, so it can be set alongside one.
             self.config = replace(self.config, token_lifetime=token_lifetime)
+        if query_timeout is not None:
+            self.config = replace(self.config, query_timeout=query_timeout)
 
         self.host = self.config.host
         self.port = self.config.port
@@ -199,8 +207,8 @@ class Connector(object):
         self.conn = None
         self._wire_input = None
         self._query_lock = Lock()
-        self._query_lease = None
         self._active_response = None
+        self._deadline = None
 
         if shared_data is None:
             self.shared_data = SimpleNamespace()
@@ -219,11 +227,43 @@ class Connector(object):
         Called automatically by query().
         """
         self.shared_data = shared_data
-        with shared_data.lock:
+        with self._session_lock():
             if shared_data.session is None:
                 self._authenticate(user, password, token)
             self.authenticated = True
             return shared_data.session
+
+    @contextmanager
+    def _session_lock(self):
+        # Another clone may hold the lock while it logs in.
+        lock, deadline = self.shared_data.lock, self._deadline
+        if deadline is None:
+            lock.acquire()
+        elif not lock.acquire(timeout=deadline.remaining()):
+            raise deadline.error()
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @contextmanager
+    def _query_context(self, query, timeout):
+        """Own the connector through login, submission and any session renewal."""
+        if not self._query_lock.acquire(blocking=False):
+            raise RuntimeError("A query is already running on this connector")
+        try:
+            if self._active_response is not None:
+                raise RuntimeError(
+                    "Finish or close the active query stream before another query")
+            self._deadline = Deadline.from_timeout(
+                self.config.query_timeout if timeout is None else timeout)
+            yield self._prepare_query(query)
+        except QueryTimeoutError:
+            self._close_transport()
+            raise
+        finally:
+            self._deadline = None
+            self._query_lock.release()
 
     def _close_transport(self):
         connection, self.conn = getattr(self, 'conn', None), None
@@ -287,7 +327,13 @@ class Connector(object):
         started = time.time()
         # Authentication runs under the shared session lock. A transport
         # reconnect must not try to renew the session and acquire it again.
-        response, output = self._query([{"Authenticate": arguments}])
+        try:
+            response, output = self._query([{"Authenticate": arguments}])
+        except QueryTimeoutError as error:
+            raise QueryTimeoutError(
+                "Login timed out before completion and the query was not sent") from error
+        if self._deadline is not None:
+            self._deadline.sent = False
         # Attribute login failures without retaining credentials in exceptions.
         login = QueryInput(None, [{"Authenticate": {}}], [])
         if output:
@@ -339,7 +385,10 @@ class Connector(object):
             "Authenticate" in query[0]
 
     def _renew_session(self, rejected_session=None, rejection=None):
-        with self.shared_data.lock:
+        if rejection is not None and self._deadline is not None:
+            # The server confirmed that no commands ran.
+            self._deadline.sent = False
+        with self._session_lock():
             session = self.shared_data.session
             if session is not None and (session is rejected_session or
                                         not session.valid()):
@@ -390,16 +439,21 @@ class Connector(object):
             if sys.platform.startswith('linux'):
                 connection.setsockopt(
                     socket.SOL_TCP, socket.TCP_QUICKACK, 1)
-            connection.settimeout(10)
+            deadline = self._deadline
+            connection.settimeout(
+                10 if deadline is None else min(10, deadline.remaining()))
             connection.connect((self.host, self.port))
             if self.use_ssl:
                 context = self._build_ssl_context()
+                if deadline is not None:
+                    connection.settimeout(min(10, deadline.remaining()))
                 connection = context.wrap_socket(
                     connection,
                     server_hostname=self.host if self.config.verify_hostname else None)
                 self.conn = connection
             connection.settimeout(None)
-            self._wire_input = BufferedInput(connection.recv)
+            self._wire_input = BufferedInput(
+                connection.recv, set_timeout=connection.settimeout)
             self.connected = True
         except BaseException:
             self._close_transport()
@@ -418,17 +472,23 @@ class Connector(object):
             try:
                 self._connect()
                 return
-            except (ProtocolError, ssl.SSLCertVerificationError, FileNotFoundError):
+            except (ProtocolError, QueryTimeoutError, ssl.SSLCertVerificationError, FileNotFoundError):
                 raise
             except OSError as error:
                 self._close_transport()
+                deadline = self._deadline
+                if deadline is not None and deadline.expired():
+                    raise deadline.error() from error
                 if maximum and attempts >= maximum:
                     raise ConnectionError(
                         f"Could not connect to ApertureDB {self.config}; "
                         f"self.connected=False, attempts={attempts}: {error}") from error
                 logger.warning("Connection attempt failed for %s%s", self.config,
                                f" ({details})" if details else "")
-                time.sleep(self.config.retry_interval_seconds)
+                pause = self.config.retry_interval_seconds
+                if deadline is not None:
+                    pause = min(pause, deadline.remaining())
+                time.sleep(pause)
 
     def connect(self, details: str = None):
         if getattr(self, '_active_response', None) is not None:
@@ -436,6 +496,20 @@ class Connector(object):
                 "Finish or close the active query stream before reconnecting")
         self._close_transport()
         self._ensure_connection(details)
+
+    def _send(self, data, deadline):
+        if deadline is None:
+            self.conn.sendall(data)
+            return
+        # TLS sendall() restarts the socket timeout for every record.
+        view = memoryview(data)
+        while view:
+            self.conn.settimeout(deadline.remaining())
+            deadline.sent = True
+            sent = self.conn.send(view)
+            if not sent:
+                raise ConnectionError("Connection closed during upload")
+            view = view[sent:]
 
     def _start_query_response(self, query_str, blobs, release):
         session = self.shared_data.session
@@ -449,31 +523,27 @@ class Connector(object):
             raise ValueError("Query header exceeds its size limit")
         body = RequestBody(query_str, blobs, limit - PREFIX.size - len(header))
         prefix = PREFIX.pack(len(header), len(body.array), len(body.records))
-        self.conn.sendall(prefix + header + body.array)
+        deadline = self._deadline
+        self._wire_input.begin(deadline)
+        if deadline is None:
+            self.conn.settimeout(None)
+        self._send(prefix + header + body.array, deadline)
         for piece in body.native_blob_chunks():
-            self.conn.sendall(piece)
+            self._send(piece, deadline)
         return native_response(self._wire_input, limit, release)
 
     def _open_query_stream(self, query, blob_array=None) -> QueryResponse:
-        if not self._query_lock.acquire(blocking=False):
+        if self._active_response is not None:
             raise RuntimeError(
                 "Finish or close the active query stream before another query")
-        lease = object()
-        self._query_lease = lease
-        state = {'ready': False, 'outcome': None}
+        deadline = self._deadline
 
         def release(success):
-            if not state['ready']:
-                state['outcome'] = success
-                return
-            if self._query_lease is lease:
+            try:
+                if not success:
+                    self._close_transport()
+            finally:
                 self._active_response = None
-                try:
-                    if not success:
-                        self._close_transport()
-                finally:
-                    self._query_lease = None
-                    self._query_lock.release()
 
         try:
             self.response_header = None
@@ -486,26 +556,24 @@ class Connector(object):
             try:
                 response = self._start_query_response(
                     query_str, blobs, release)
+            except QueryTimeoutError:
+                raise
             except OSError as error:
+                if deadline is not None and (
+                        isinstance(error, TimeoutError) or deadline.expired()):
+                    raise deadline.error() from error
                 if isinstance(error, ConnectionError):
                     raise
                 raise ConnectionError(
                     "Query transport failed; the request was not replayed") from error
             self.response_header = response.header
             self._active_response = None if response.closed else response
-            state['ready'] = True
-            if state['outcome'] is not None:
-                release(state['outcome'])
             return response
         except BaseException:
-            state['ready'] = True
             release(False)
             raise
 
     def _prepare_query(self, query):
-        if self._active_response is not None:
-            raise RuntimeError(
-                "Finish or close the active query stream before another query")
         self.response, self.blobs = None, []
         self.response_header = None
         if not self.should_authenticate or self._is_authentication_query(query):
@@ -530,13 +598,18 @@ class Connector(object):
             return response.json, output
 
     @contextmanager
-    def query_stream(self, q, blobs: Optional[InputBlobs] = None) -> Iterator[QueryResponse]:
+    def query_stream(self, q, blobs: Optional[InputBlobs] = None, *,
+                     timeout: Optional[float] = None) -> Iterator[QueryResponse]:
         """Execute a query with JSON metadata and lazy ordered output blobs.
 
         Args:
             q (list | str): Command array or its JSON representation.
             blobs (InputBlobs, optional): Ordered input bytes. Protocol v4 also
                 accepts UploadError and PartialUpload from aperturedb.types.
+            timeout (float, optional): Seconds until the whole response must be
+                received, including the time spent processing it inside the
+                ``with`` block. Defaults to the connector's ``query_timeout``;
+                0 removes the limit.
 
         Yields:
             QueryResponse: Metadata and ordered ``ResponseBlob`` objects or error dicts.
@@ -572,10 +645,9 @@ class Connector(object):
 
         Queries are never replayed after uncertain transport failures.
         """
-        query_session = self._prepare_query(q)
-        started = time.time()
-        response = self._open_query_stream(q, blobs)
-        try:
+        with self._query_context(q, timeout) as query_session:
+            started = time.time()
+            response = self._open_query_stream(q, blobs)
             if query_session is not None and self._is_session_rejected(response.json):
                 # An authorization rejection guarantees no commands ran. It
                 # must have no blobs and be complete before retrying safely.
@@ -592,6 +664,8 @@ class Connector(object):
                                     rejection=response.json)
                 started = time.time()
                 response = self._open_query_stream(q, blobs)
+        # The open response owns its deadline until consumed or closed.
+        try:
             yield response
         finally:
             response.close()
@@ -602,7 +676,8 @@ class Connector(object):
                 self.last_query_time = time.time() - started
                 self.last_query_timestamp = datetime.now()
 
-    def query(self, q, blobs: Optional[InputBlobs] = None) -> tuple[QueryResults, OutputBlobs]:
+    def query(self, q, blobs: Optional[InputBlobs] = None, *,
+              timeout: Optional[float] = None) -> tuple[QueryResults, OutputBlobs]:
         """
         Execute a query, authenticating or renewing the shared session as needed.
 
@@ -617,9 +692,15 @@ class Connector(object):
             q (json): native query to be sent
             blobs (InputBlobs, optional): Ordered input bytes. Protocol v4 also
                 accepts UploadError and PartialUpload from aperturedb.types.
+            timeout (float, optional): Seconds the whole query may take. Defaults
+                to the connector's ``query_timeout``; 0 removes the limit.
 
         Raises:
             ConnectionError: Fatal error, connection to server lost
+            QueryTimeoutError: The time limit passed. The connection is closed and
+                the query is not replayed. If it was already sent, any changes it
+                makes may have been saved. This is also a ``ConnectionError`` and
+                a ``TimeoutError``.
 
         Returns:
             A pair of ordered results and output blobs. Each blob is bytes or,
@@ -629,29 +710,29 @@ class Connector(object):
             results.header or self.response_header. A successful command
             inside a rolled-back transaction does not imply a saved change.
         """
-        query_session = self._prepare_query(q)
-        try:
-            start = time.time()
-            self.response, self.blobs = self._query(q, blobs)
-            if query_session is not None and \
-                    self._is_session_rejected(self.response):
-                if self.blobs:
-                    self.close()
-                    raise ProtocolError(
-                        "Session rejection included unexpected output blobs")
-                logger.warning(
-                    "Session rejected by server. Renewing and retrying query.")
-                self._renew_session(rejected_session=query_session,
-                                    rejection=self.response)
+        with self._query_context(q, timeout) as query_session:
+            try:
                 start = time.time()
                 self.response, self.blobs = self._query(q, blobs)
-            self.last_query_time = time.time() - start
-            self.last_query_timestamp = datetime.now()
-            return self.response, self.blobs
-        except BaseException as e:
-            logger.critical("Failed to query",
-                            exc_info=True, stack_info=True)
-            raise
+                if query_session is not None and \
+                        self._is_session_rejected(self.response):
+                    if self.blobs:
+                        self.close()
+                        raise ProtocolError(
+                            "Session rejection included unexpected output blobs")
+                    logger.warning(
+                        "Session rejected by server. Renewing and retrying query.")
+                    self._renew_session(rejected_session=query_session,
+                                        rejection=self.response)
+                    start = time.time()
+                    self.response, self.blobs = self._query(q, blobs)
+                self.last_query_time = time.time() - start
+                self.last_query_timestamp = datetime.now()
+                return self.response, self.blobs
+            except BaseException:
+                logger.critical("Failed to query",
+                                exc_info=True, stack_info=True)
+                raise
 
     def clone(self) -> Connector:
         """

@@ -4,9 +4,12 @@ import json
 import math
 import struct
 import sys
+import time
 from collections.abc import Mapping
+from itertools import chain
+from threading import TIMEOUT_MAX
 
-from aperturedb.QueryError import IncompleteBlobError
+from aperturedb.QueryError import IncompleteBlobError, QueryTimeoutError
 from aperturedb.types import BlobError, IncompleteBlob, PartialUpload, QueryResults, UploadError
 
 PROTOCOL_VERSION = 4
@@ -43,10 +46,48 @@ def _upload_record(blob):
     return len(data), data
 
 
+class Deadline:
+    """One time limit for a whole query, including connecting and logging in."""
+
+    @classmethod
+    def from_timeout(cls, seconds):
+        if seconds is None:
+            return None
+        if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+                or not 0 <= seconds <= TIMEOUT_MAX):
+            raise ValueError(
+                f"The query timeout must be a positive number of seconds up to {TIMEOUT_MAX}, or 0 for no limit")
+        return cls(seconds) if seconds else None
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.expires = time.monotonic() + seconds
+        self.sent = False
+
+    def expired(self):
+        return time.monotonic() >= self.expires
+
+    def remaining(self, received=0):
+        left = self.expires - time.monotonic()
+        if left <= 0:
+            raise self.error(received)
+        return left
+
+    def error(self, received=0):
+        if not self.sent:
+            return QueryTimeoutError(
+                f"Query timed out after {self.seconds:g} s before it was sent")
+        return QueryTimeoutError(
+            f"No complete response after {self.seconds:g} s "
+            f"({received} bytes received). The query was not replayed. "
+            "Any changes it makes may have been saved")
+
+
 class RequestBody:
     """Preflight each record before sending the header or HTTP Content-Length."""
 
-    def __init__(self, query, blobs, limit):
+    def __init__(self, query, blobs, limit, deadline=None):
+        self.deadline = deadline
         self.array = query.encode("utf-8")
         self.size = len(self.array)
         self.records = []
@@ -66,8 +107,16 @@ class RequestBody:
         return self.size
 
     def __iter__(self):
-        yield self.array
-        yield from self.blob_records()
+        pieces = chain((self.array,), self.blob_records())
+        if self.deadline is None:
+            yield from pieces
+            return
+        # Small pieces let a slow upload notice the deadline.
+        for piece in pieces:
+            for start in range(0, len(piece), CHUNK_SIZE):
+                self.deadline.remaining()
+                self.deadline.sent = True
+                yield piece[start:start + CHUNK_SIZE]
 
     def native_blob_chunks(self):
         """Coalesce small fragments without copying large uploads or padding."""
@@ -207,16 +256,40 @@ def _http_metadata(response):
 
 
 class BufferedInput:
-    def __init__(self, receive):
+    def __init__(self, receive, *, set_timeout=None, deadline=None, started=None):
         self.receive = receive
+        self.set_timeout = set_timeout
         self.buffer = b""
         self.position = 0
         self.consumed = 0
+        self.begin(deadline, started)
+
+    def begin(self, deadline=None, started=None):
+        """Start timing and counting the response to one request."""
+        self.deadline = deadline
+        self.started = time.monotonic() if started is None else started
+        self.received = 0
+
+    def _receive(self):
+        if self.deadline is None:
+            return self.receive(CHUNK_SIZE)
+        remaining = self.deadline.remaining(self.received)
+        if self.set_timeout is not None:
+            self.set_timeout(remaining)
+        try:
+            return self.receive(CHUNK_SIZE)
+        except OSError as error:
+            if isinstance(error, TimeoutError) or self.deadline.expired():
+                raise self.deadline.error(self.received) from error
+            raise
 
     def _fill(self):
         if self.position == len(self.buffer):
-            self.buffer = self.receive(CHUNK_SIZE)
+            self.buffer = self._receive()
             self.position = 0
+            self.received += len(self.buffer)
+            if self.deadline is not None:
+                self.deadline.remaining(self.received)
         return bool(self.buffer)
 
     def require_end(self):
@@ -228,6 +301,9 @@ class BufferedInput:
     def _take(self, count):
         end = self.position + count
         if end <= len(self.buffer):
+            # The caller may have paused between reads of a buffered blob.
+            if count and self.deadline is not None:
+                self.deadline.remaining(self.received)
             result = self.buffer[self.position:end]
             self.position = end
             self.consumed += count
@@ -235,7 +311,10 @@ class BufferedInput:
         output = bytearray()
         while count:
             if not self._fill():
-                raise ProtocolError("Incomplete query response")
+                raise ProtocolError(
+                    "Connection closed before the full response arrived "
+                    f"({self.received} bytes received after "
+                    f"{time.monotonic() - self.started:.1f} s)")
             size = min(count, len(self.buffer) - self.position)
             output.extend(self.buffer[self.position:self.position + size])
             self.position += size
@@ -423,7 +502,7 @@ def native_response(source, limit, release):
                           header, array_size, count)
 
 
-def http_response(response, limit, release):
+def http_response(response, limit, release, deadline=None, started=None):
     header, array_size, count = _http_metadata(response)
     media_type = response.headers.get("Content-Type", "").partition(";")[0]
     if media_type.strip().lower() != "application/json":
@@ -439,7 +518,8 @@ def http_response(response, limit, release):
 
     chunks = (chunk for chunk in response.iter_content(
         chunk_size=CHUNK_SIZE) if chunk)
-    source = BufferedInput(lambda _: next(chunks, b""))
+    source = BufferedInput(lambda _: next(chunks, b""),
+                           deadline=deadline, started=started)
 
     def check_end():
         source.require_end()

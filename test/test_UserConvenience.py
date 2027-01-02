@@ -47,10 +47,11 @@ class TestUserConvenience():
         reconstructed.close()
         posts = 0
 
-        def mock_post(self, url, headers, data, verify, stream, allow_redirects):
+        def mock_post(self, url, headers, data, verify, stream, allow_redirects, timeout):
             nonlocal posts
             assert stream is True
             assert allow_redirects is False
+            assert timeout is None
             assert str(expected_port) in url
             r = reply(data)
             posts += 1
@@ -82,10 +83,11 @@ class TestUserConvenience():
         reconstructed.close()
         posts = 0
 
-        def mock_post(self, url, headers, data, verify, stream, allow_redirects):
+        def mock_post(self, url, headers, data, verify, stream, allow_redirects, timeout):
             nonlocal posts
             assert stream is True
             assert allow_redirects is False
+            assert timeout is None
             r = reply(data)
             posts += 1
             return r

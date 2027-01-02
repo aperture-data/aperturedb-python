@@ -83,6 +83,27 @@ oras pull registry-1.docker.io/aperturedata/aperturedb-python:1.0.3 -o "$wheel_d
 python -m pip install "$wheel_dir"/aperturedb-*-py3-none-any.whl
 ```
 
+## Query timeouts
+
+Queries have no time limit by default. Set `query_timeout` in seconds on the connector or
+`Configuration` to limit every query. Pass `timeout` to `query` or `query_stream` to
+override that limit for one request.
+
+```python
+db = Connector(host="db.example.com", user="admin", password=password, query_timeout=60)
+db.query(long_query, timeout=600)
+db.query(longer_query, timeout=0)  # no limit
+```
+
+The limit includes connecting, logging in, sending the query and reading the response.
+For streams, time between reads counts too. DNS lookups and blocking HTTP operations
+can delay detection of a timeout.
+
+When the SDK detects a timeout, it closes the connection and raises
+`QueryTimeoutError` from `aperturedb.QueryError`. The server may already have
+saved changes by the time it detects the disconnect, so the SDK does not replay
+the query. The next query reconnects automatically.
+
 ## Authentication and shared sessions
 
 The SDK signs in when you first run a query and renews the session as needed.

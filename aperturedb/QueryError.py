@@ -16,6 +16,10 @@ class IncompleteBlobError(Exception):
             f"Incomplete blob ({self.successful_bytes} of {self.size} bytes)")
 
 
+class QueryTimeoutError(ConnectionError, TimeoutError):
+    """The query's time limit passed. The connection was closed and nothing was replayed."""
+
+
 def is_error_status(status):
     """Only success, skipped and already existing are normal command results."""
     return type(status) is not int or not 0 <= status <= 2

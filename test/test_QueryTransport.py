@@ -401,17 +401,15 @@ class QueryTransportTests(unittest.TestCase):
 
             with self.subTest(payload=raw, transport='http'):
                 failed = FakeHttpResponse(raw, [b'unread'], fragment=1)
-                db = self.rest([failed,
-                                FakeHttpResponse([]), FakeHttpResponse([])])
+                db = self.rest([failed])
+                session = db.http_session
                 with self.assertRaisesRegex(ProtocolError, 'Invalid response JSON'):
                     with db.query_stream(write):
                         self.fail(
                             'Overflow must fail before yielding a stream')
                 self.assertTrue(failed.closed)
                 self.assertFalse(db.connected)
-                self.assertEqual(len(db.http_session.posts), 1)
-                self.assertEqual(db.query([]), ([], []))
-                self.assertEqual(len(db.http_session.posts), 2)
+                self.assert_http_reconnect(db, session)
 
     def test_json_limits_and_invalid_input(self):
         data = b' \t' + b'[' * 256 + b']' * 256
@@ -472,6 +470,26 @@ class QueryTransportTests(unittest.TestCase):
             self.assertEqual(
                 request.headers["ApertureDB-Blob-Count"], str(len(uploads)))
             self.assertEqual(b''.join(request.body), expected)
+
+    def test_timed_http_upload_generates_padding_on_demand(self):
+        db = self.rest([FakeHttpResponse([])])
+        db.query([], [PartialUpload(b'a', 10 * CHUNK_SIZE)], timeout=30)
+        body = db.http_session.posts[0][1]["data"]
+        generated = []
+        records = body.blob_records()
+
+        def track_records():
+            for piece in records:
+                generated.append(len(piece))
+                yield piece
+
+        with patch.object(body, "blob_records", track_records):
+            chunks = iter(body)
+            self.assertEqual(next(chunks), b'[]')
+            self.assertEqual(generated, [])
+            self.assertEqual(next(chunks), struct.pack('!q', 10 * CHUNK_SIZE))
+            self.assertEqual(generated, [8])
+            self.assertEqual(sum(map(len, chunks)), len(body) - 10)
 
     def test_partial_upload_padding_is_bounded_and_charged_in_full(self):
         size = 3 * CHUNK_SIZE + 29
@@ -904,6 +922,15 @@ class QueryTransportTests(unittest.TestCase):
         self.addCleanup(db.close)
         return db
 
+    def assert_http_reconnect(self, db, session):
+        self.assertEqual(len(session.posts), 1)
+        self.assertIsNone(db.http_session)
+        fresh = FakeHttpSession([FakeHttpResponse([])])
+        with patch('aperturedb.ConnectorRest.requests.Session', return_value=fresh):
+            self.assertEqual(db.query([]), ([], []))
+        self.assertEqual(len(fresh.posts), 1)
+        self.assertEqual(fresh.posts[0][1]["data"].array, b'[]')
+
     def test_http_request_matches_native_body_with_known_content_length(self):
         blobs = [b'raw\0\xff', b'', b'\r\n--example-boundary\r\ninside blob']
         query = ' \t[{"AddBlob":{"class":"résumé"}}]\n'
@@ -1005,14 +1032,11 @@ class QueryTransportTests(unittest.TestCase):
                 self.closed = True
                 raise OSError('Unable to close HTTP response')
 
-        db = self.rest([FailingClose([], [b'blob']),
-                        FakeHttpResponse([]),
-                        FakeHttpResponse([])])
+        db = self.rest([FailingClose([], [b'blob'])])
+        session = db.http_session
         with self.assertRaises(ConnectionError):
             db.query([])
-        self.assertEqual(len(db.http_session.posts), 1)
-        self.assertEqual(db.query([]), ([], []))
-        self.assertEqual(len(db.http_session.posts), 2)
+        self.assert_http_reconnect(db, session)
 
     def test_http_rejects_trailing_bytes_even_across_read_boundaries(self):
         for blobs in ([], [b'abc'], [b''], [{"status": -1, "info": "failed"}]):

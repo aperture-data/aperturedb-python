@@ -44,6 +44,8 @@ class Configuration:
     # Seconds each token from a password or personal-token login stays valid (ApertureDB 1.0+).
     # Not stored in keys.
     token_lifetime: int = None
+    # Seconds each query may take (None or 0 means no limit). Not stored in keys.
+    query_timeout: float = None
 
     def __post_init__(self):
         if self.port is None:
