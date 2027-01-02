@@ -407,24 +407,36 @@ class Query():
     This is the underlying class to generate a query using python code.
     """
     db_object = "Entity"
-    next = None
+
+    def commands(self) -> List[Query]:
+        """Return the specifications in execution order."""
+        chain = []
+        command = self
+        while command is not None:
+            chain.append(command)
+            command = command.next
+        return chain
 
     def connected_to(self,
                      spec: Query,
                      adj_to: int = 0) -> Query:
         """
-        Can be used to connect two commands together, for non trivial queries.
-        This is the lower level function to create a query.
+        Append a command or chain to this query. Each command traverses
+        from the preceding command in the resulting chain.
 
         Args:
-            spec (Query): One command of the query.
-            adj_to (int, optional): The command to refer to. Defaults to 0.
+            spec (Query): The first command to append.
+            adj_to (int, optional): Explicit reference for the first appended
+                command. Zero assigns the next reference automatically.
 
         Returns:
             Query: The completed, connected query.
         """
-        spec.adj_to = self.adj_to + 1 if adj_to == 0 else adj_to
-        self.next = spec
+        chain = self.commands()
+        if not set(chain).isdisjoint(spec.commands()):
+            raise ValueError("A query cannot contain a cycle")
+        spec.adj_to = adj_to
+        chain[-1].next = spec
         return self
 
     def command_properties(self, prop: str = "") -> List[str]:
@@ -437,12 +449,7 @@ class Query():
         Returns:
             List[str]: Properties from commands in the order they should be executed.
         """
-        chain = []
-        p = self
-        while p is not None:
-            chain.append(getattr(p, prop))
-            p = p.next
-        return chain
+        return [getattr(command, prop) for command in self.commands()]
 
     @classmethod
     def spec(cls,
@@ -471,7 +478,8 @@ class Query():
             with_class (ObjectType, optional): _description_. Defaults to ObjectType.CUSTOM.
             limit (int, optional): _description_. Defaults to -1.
             sort (Sort, optional): _description_. Defaults to None.
-            list (List[str], optional): _description_. Defaults to None.
+            list (List[str], optional): Properties to project. Collection
+                retrieval also requests each object's `_uniqueid`.
             engine (str, optional): Descriptor search engine for k_neighbors searches.
                 Defaults to the preferred index on the selected descriptor class.
             metric (str, optional): Descriptor distance metric. When a client is supplied,
@@ -529,6 +537,7 @@ class Query():
         self.group_by_src = group_by_src
         self.blobs = blobs
         self.adj_to = adj_to + 1
+        self.next = None
         self.set = set
         self.vector = vector
         self.k_neighbors = k_neighbors
@@ -537,7 +546,29 @@ class Query():
         self.max_exact_scan = max_exact_scan
         self.filtered_knn = filtered_knn
 
-    def query(self, client=None) -> List[dict]:
+    def query(self, client=None, *, uniqueids=False) -> Tuple[List[dict], List[bytes]]:
+        """Build a native query and its input blobs in traversal order."""
+        query, blobs = [], []
+        references = set()
+        previous = 0
+        for spec in self.commands():
+            reference = spec.adj_to or previous + 1
+            if reference <= 0 or reference in references:
+                raise ValueError(
+                    "Query references must be positive and distinct")
+            references.add(reference)
+            params = {"_ref": reference}
+            if previous:
+                params["is_connected_to"] = {"ref": previous}
+            if uniqueids:
+                params["uniqueids"] = True
+            query.append(spec._find_command(params, client))
+            if spec.blob:
+                blobs.append(spec.blob)
+            previous = reference
+        return query, blobs
+
+    def _find_command(self, cmd_params, client):
         object_type = self.db_object.value if isinstance(
             self.db_object, ObjectType) else self.db_object
         if self.with_class:
@@ -553,7 +584,7 @@ class Query():
                 raise ValueError(
                     "set and with_class select different descriptor classes")
         results_section = "results"
-        cmd_params = {results_section: {}, "_ref": self.adj_to}
+        cmd_params[results_section] = {}
         if self.limit != -1:
             cmd_params["limit"] = self.limit
         if self.sort:
@@ -568,7 +599,9 @@ class Query():
             cmd_params["constraints"] = self.constraints.constraints
         if self.operations:
             cmd_params["operations"] = self.operations.operations_arr
-        selector = self.with_class if object_type == "Entity" else object_type
+        selector = object_type
+        if object_type == "Entity":
+            selector = self.with_class or ObjectType.ENTITY.value
         target, name = QueryBuilder.split_type_selector(selector)
         descriptor_class = self.set or name or self.with_class
         if self.set or target == "descriptor" or object_type == ObjectType.DESCRIPTOR.value:
@@ -607,18 +640,4 @@ class Query():
         cmd = QueryBuilder.find_command(
             oclass=selector, params=cmd_params)
         self.find_command = list(cmd.keys())[0]
-        query = [cmd]
-        blobs = []
-        if self.blob:
-            blobs.append(self.blob)
-
-        if self.next:
-            next_commands, next_blobs = self.next.query(client=client)
-            list(next_commands[0].values())[0]["is_connected_to"] = {
-                "ref": self.adj_to
-            }
-            # list(next_commands[0].values())[0]["_ref"] = self.adj_to
-            query.extend(next_commands)
-            blobs.extend(next_blobs)
-
-        return query, blobs
+        return cmd

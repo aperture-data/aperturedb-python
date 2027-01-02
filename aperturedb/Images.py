@@ -203,9 +203,8 @@ class Images(Entities):
     # DW interface ends
 
     def __init__(self, client, batch_size=100, response=None, **kwargs):
-        super().__init__(client, response)
-
-        self.client = client
+        super().__init__(client, response, type=kwargs.get("type"),
+                         spec=kwargs.get("spec"))
 
         self.images = {}
         self.images_ids = []
@@ -216,7 +215,7 @@ class Images(Entities):
         self.color_for_tag = {}
 
         self.constraints = None
-        self.operations = None
+        self.operations = self.spec.operations if self.spec else None
         self.format = None
         self.limit = None
         self.query = None

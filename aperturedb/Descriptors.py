@@ -62,6 +62,7 @@ class Descriptors(Entities):
                                     max_exact_scan=max_exact_scan, filtered_knn=filtered_knn),
                 "distances": distances,
                 "blobs": blobs,
+                "uniqueids": True,
                 "results": results,
                 "k_neighbors": k_neighbors,
             }

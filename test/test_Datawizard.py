@@ -1,11 +1,17 @@
 import logging
+import struct
+
+import pytest
+
 from aperturedb.Blobs import Blobs
 from aperturedb.BoundingBoxes import BoundingBoxes
 from aperturedb.Constraints import Constraints
+from aperturedb.Descriptors import Descriptors
 from aperturedb.Entities import Entities
 from aperturedb.Images import Images
-from aperturedb.Query import Query
+from aperturedb.Query import ObjectType, Query
 from aperturedb.Query import generate_add_query
+from aperturedb.QueryError import QueryError
 from aperturedb.DataModels import ImageDataModel, IdentityDataModel
 import random
 from typing import List
@@ -57,6 +63,93 @@ class TestDataWizardEntities():
 
         assert len(persons) == len(retired_persons)
         assert all(p["risk_factor"] == (p["age"] - 60) // 10 for p in persons)
+
+    def test_projected_updates_use_the_object_type(self, db, media_csv):
+        records = [
+            (Images, "Image", "Photos"),
+            (Blobs, "Blob", "Files"),
+            (Descriptors, "Descriptor", "Features"),
+        ]
+        db.query([{"Add" + name: {"class": cls, "properties": {"id": i}}}
+                  for i, (_, name, cls) in enumerate(records)],
+                 [(media_csv / "photo.png").read_bytes(), b"data", struct.pack("2f", 1, 2)])
+        assert db.last_query_ok()
+
+        projection = ["id"]
+        for i, (wrapper, name, cls) in enumerate(records):
+            objects = wrapper.retrieve(
+                db, Query.spec(with_class=cls, list=projection))
+            assert isinstance(objects, wrapper)
+            assert len(objects) == 1 and objects.response[0]["_uniqueid"]
+            selected = objects.filter(lambda row: row["id"] == i)
+            assert selected.update_properties([{"updated": i}])
+            assert db.get_response()[0]["Update" + name]["count"] == 1
+            response, _ = db.query([{"Find" + name: {
+                "with_class": cls, "results": {"list": ["updated"]}}}])
+            assert response[0]["Find" + name]["entities"][0]["updated"] == i
+        assert projection == ["id"]
+
+    def test_generic_retrieval_respects_explicit_object_type(self, db):
+        db.query([{"AddBlob": {"class": "Files"}}], [b"data"])
+        assert db.last_query_ok()
+        spec = Query.spec(with_class="Files", list=["id"])
+        spec.db_object = ObjectType.BLOB
+        files, = Entities.retrieve_entities(db, spec)
+        assert isinstance(files, Blobs)
+        assert len(files) == 1
+
+    def test_combined_collections_must_share_client_and_type(self):
+        client = object()
+        people = Entities(client, [{"name": "Sam"}], type="Person")
+        assert len(people + people) == 2
+        for other in (Entities(object(), [], type="Person"),
+                      Entities(client, [], type="Company"), Blobs(client, [])):
+            with pytest.raises(ValueError, match="same client and object type"):
+                people + other
+
+    def test_property_updates_require_one_match_per_object(self, db):
+        db.query([{"AddBlob": {"class": "Files"}}], [b"data"])
+        assert db.last_query_ok()
+        files = Entities.retrieve(db, Query.spec(with_class="blob:Files"))
+        assert len(files) == 1
+        with pytest.raises(ValueError, match="one property dictionary"):
+            files.update_properties([])
+        db.query([{"DeleteBlob": {"with_class": "Files"}}])
+        assert db.last_query_ok()
+        with pytest.raises(QueryError, match="exactly one object") as caught:
+            files.update_properties([{"updated": True}])
+        assert caught.value.command == "UpdateBlob"
+        assert caught.value.response["count"] == 0
+
+    @pytest.mark.parametrize("form", ["fluent", "nested", "stepwise"])
+    def test_linked_projections_follow_each_hop(self, db, form):
+        db.query([
+            {"AddEntity": {"class": "Start", "_ref": 1}},
+            {"AddEntity": {"class": "Middle", "_ref": 2,
+                           "connect": {"class": "Step", "ref": 1}}},
+            {"AddEntity": {"class": "End", "properties": {"id": 2},
+                           "connect": {"class": "Step", "ref": 2}}},
+            {"AddEntity": {"class": "End", "properties": {"id": 3},
+                           "connect": {"class": "Shortcut", "ref": 1}}},
+        ])
+        assert db.last_query_ok()
+        start = Query.spec(with_class="Start", list=["id"])
+        middle = Query.spec(
+            with_class="Middle", list=["id"], group_by_src=True)
+        end = Query.spec(with_class="End", list=["id"], group_by_src=True)
+        if form == "fluent":
+            start.connected_to(middle).connected_to(end)
+        elif form == "nested":
+            start.connected_to(middle.connected_to(end))
+        else:
+            start.connected_to(middle)
+            middle.connected_to(end)
+        commands, _ = start.query()
+        params = [command["FindEntity"] for command in commands]
+        assert [p["_ref"] for p in params] == [1, 2, 3]
+        assert [p["is_connected_to"]["ref"] for p in params[1:]] == [1, 2]
+        rows = Entities.retrieve(db, start)
+        assert [row["id"] for row in rows] == [2]
 
 
 class TestDataWizardImages:
@@ -123,6 +216,18 @@ def make_people(count: int, image_path: str) -> List[object]:
 
 
 class TestQueryBuilder():
+    def test_appended_chains_respect_explicit_references_and_reject_cycles(self):
+        first = Query.spec(with_class="Start")
+        second = Query.spec(with_class="Middle")
+        third = Query.spec(with_class="End")
+        first.connected_to(second.connected_to(third), adj_to=7)
+        commands, _ = first.query()
+        params = [command["FindEntity"] for command in commands]
+        assert [p["_ref"] for p in params] == [1, 7, 8]
+        assert params[-1]["is_connected_to"] == {"ref": 7}
+        with pytest.raises(ValueError, match="cycle"):
+            third.connected_to(first)
+
     def test_all_info_preserved(self, media_csv):
         # this will create 10 people entities.
         # Each person will have 2 hands (+1 connection via dominant hand)
