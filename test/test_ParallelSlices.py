@@ -1,9 +1,12 @@
 """Input positions stay tied to the source through slicing and batching."""
 
-from unittest.mock import Mock
+import threading
+import time
+from unittest.mock import Mock, patch
 
 import pytest
 
+from aperturedb import Parallelizer
 from aperturedb.ParallelLoader import ParallelLoader
 from aperturedb.ParallelQuery import ParallelQuery
 from aperturedb.ParallelQuerySet import ParallelQuerySet
@@ -144,3 +147,45 @@ def test_partition_offset_is_applied_once(materialized):
     callbacks = source.response_handler.call_args_list
     indices = [call.args[-1] for call in callbacks]
     assert indices == list(range(32, 36) if materialized else range(30, 38))
+
+
+def test_batched_run_returns_promptly_after_workers_finish():
+    completed = []
+
+    def worker(index, generator, start, end, run_event):
+        time.sleep(0.01)
+        completed.append((index, run_event.is_set(),
+                         threading.current_thread()))
+
+    runner = Parallelizer.Parallelizer()
+    runner.worker = worker
+    start = time.monotonic()
+    runner.batched_run(range(2), batchsize=1, numthreads=2, stats=False)
+    assert time.monotonic() - start < 0.9
+    assert sorted((i, running) for i, running, _ in completed) == [
+        (0, True), (1, True)]
+    assert all(not thread.is_alive() for _, _, thread in completed)
+
+
+def test_batched_run_stops_and_joins_workers_on_interrupt():
+    started = threading.Event()
+    workers = []
+
+    def worker(index, generator, start, end, run_event):
+        workers.append(threading.current_thread())
+        started.set()
+        deadline = time.monotonic() + 5
+        while run_event.is_set() and time.monotonic() < deadline:
+            time.sleep(0.001)
+
+    def interrupt(**kwargs):
+        assert started.wait(2)
+        raise KeyboardInterrupt
+
+    runner = Parallelizer.Parallelizer()
+    runner.worker = worker
+    with patch.object(Parallelizer, "threading", wraps=threading) as module:
+        module.Semaphore.return_value.acquire.side_effect = interrupt
+        runner.batched_run(range(1), batchsize=1, numthreads=1, stats=False)
+    assert len(workers) == 1
+    assert not workers[0].is_alive()

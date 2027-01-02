@@ -2,7 +2,6 @@ import math
 import time
 import threading
 
-from threading import Thread
 from tqdm import tqdm as tqdm
 
 
@@ -69,25 +68,36 @@ class Parallelizer:
             elements_per_thread = math.ceil(
                 self.total_actions / self.numthreads)
 
-        thread_arr = []
-        for i in range(self.numthreads):
-            idx_start = i * elements_per_thread
-            idx_end = min(idx_start + elements_per_thread,
-                          self.total_actions)
+        # Wait for worker completion separately from join so an interrupt
+        # during the wait can stop the workers before joining each of them.
+        finished = threading.Semaphore(0)
 
-            thread_add = Thread(target=self.worker,
-                                args=(i, generator, idx_start, idx_end, run_event))
-            thread_arr.append(thread_add)
+        def run_worker(index, start, end):
+            try:
+                self.worker(index, generator, start, end, run_event)
+            finally:
+                finished.release()
 
-        a = [th.start() for th in thread_arr]
+        threads = []
         try:
-            while run_event.is_set() and any([th.is_alive() for th in thread_arr]):
-                time.sleep(1)
+            for i in range(self.numthreads):
+                start = i * elements_per_thread
+                end = min(start + elements_per_thread, self.total_actions)
+                thread = threading.Thread(
+                    target=run_worker, args=(i, start, end))
+                threads.append(thread)
+                thread.start()
+            pending = len(threads)
+            while pending and run_event.is_set():
+                if finished.acquire(timeout=1):
+                    pending -= 1
         except KeyboardInterrupt:
             print("Interrupted ... Shutting down workers")
         finally:
             run_event.clear()
-            a = [th.join() for th in thread_arr]
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join()
 
         # Update progress bar to completion
         if self.stats:
