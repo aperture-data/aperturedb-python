@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import logging
 import datetime
+import errno
 import os
 import json
 import requests
@@ -53,19 +54,16 @@ if "ADB_LOG_FILE" in os.environ:
 
 if error_file_name is not None:
     # detachable file handler allows program to run from working directory
-    # without write access; adb is a use case for this.
+    # without write access, for example when running adb.
     class DetachableFileHandler(logging.FileHandler):
-        def __init__(self, file_path, delay=False):
-            super().__init__(file_path, delay=delay)
-
         def emit(self, record):
             try:
                 super().emit(record)
-            except PermissionError as pErr:
-                for h in logger.handlers[:]:
-                    if h == self:
-                        logger.removeHandler(h)
-                        break
+            except OSError as error:
+                if not isinstance(error, PermissionError) and error.errno != errno.EROFS:
+                    raise
+                logger.removeHandler(self)
+                self.close()
                 logging.warning(
                     f"Unable to write to {self.baseFilename}, removing file logging")
 

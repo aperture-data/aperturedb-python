@@ -1,4 +1,8 @@
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -8,6 +12,27 @@ from aperturedb.cli import configure
 from aperturedb.Configuration import Configuration
 from aperturedb.Connector import Connector
 from aperturedb.ConnectorRest import ConnectorRest
+
+
+def test_offline_import_with_read_only_log(tmp_path):
+    # Exercise the first warning during import in a fresh Python process.
+    script = """
+import errno
+import logging
+from unittest.mock import patch
+
+with (patch("requests.get", side_effect=ConnectionError("offline")),
+      patch.object(logging.FileHandler, "_open", side_effect=OSError(errno.EROFS, "read-only")) as opened):
+    import aperturedb
+    aperturedb.logger.warning("another warning")
+    opened.assert_called_once()
+    assert aperturedb.error_file_handler not in aperturedb.logger.handlers
+    assert aperturedb.error_console_handler in aperturedb.logger.handlers
+"""
+    env = dict(os.environ, ADB_LOG_FILE=str(tmp_path / "sdk.log"),
+               LOG_FILE_LEVEL="WARNING")
+    subprocess.run([sys.executable, "-c", script], env=env, check=True,
+                   cwd=Path(__file__).resolve().parents[1])
 
 
 def test_direct_connector_port_selection():
