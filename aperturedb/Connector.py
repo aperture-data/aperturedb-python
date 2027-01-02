@@ -26,7 +26,6 @@
 #
 from __future__ import annotations
 from typing import Optional, Any, Iterator
-from collections.abc import Mapping
 import sys
 import os
 import socket
@@ -133,7 +132,8 @@ class Connector(object):
             shortly before the token expires, or when the server rejects it.
         query_timeout (float): Seconds each query may take, including connecting and
             logging in. A query that takes longer raises `QueryTimeoutError`.
-            DNS lookups and blocking HTTP operations can delay the exception.
+            DNS lookups, blocking HTTP operations and JSON processing can delay
+            the exception.
             When unset or 0, queries have no time limit.
 
     The Configuration class options:
@@ -233,14 +233,15 @@ class Connector(object):
             self.authenticated = True
             return shared_data.session
 
-    @contextmanager
     def _session_lock(self):
+        lock = self.shared_data.lock
+        return lock if self._deadline is None else self._timed_session_lock(lock)
+
+    @contextmanager
+    def _timed_session_lock(self, lock):
         # Another clone may hold the lock while it logs in.
-        lock, deadline = self.shared_data.lock, self._deadline
-        if deadline is None:
-            lock.acquire()
-        elif not lock.acquire(timeout=deadline.remaining()):
-            raise deadline.error()
+        if not lock.acquire(timeout=self._deadline.remaining()):
+            raise self._deadline.error()
         try:
             yield
         finally:
@@ -524,12 +525,13 @@ class Connector(object):
         body = RequestBody(query_str, blobs, limit - PREFIX.size - len(header))
         prefix = PREFIX.pack(len(header), len(body.array), len(body.records))
         deadline = self._deadline
-        self._wire_input.begin(deadline)
-        if deadline is None:
+        if deadline is None and self._wire_input.deadline is not None:
             self.conn.settimeout(None)
+        self._wire_input.begin(deadline)
         self._send(prefix + header + body.array, deadline)
-        for piece in body.native_blob_chunks():
-            self._send(piece, deadline)
+        if body.records:
+            for piece in body.native_blob_chunks():
+                self._send(piece, deadline)
         return native_response(self._wire_input, limit, release)
 
     def _open_query_stream(self, query, blob_array=None) -> QueryResponse:
@@ -550,12 +552,9 @@ class Connector(object):
             self._ensure_connection("Initial connection from query")
             query_str = query if isinstance(
                 query, str) else json.dumps(query, default=str)
-            if isinstance(blob_array, Mapping):
-                raise TypeError("Provide an ordered sequence of input blobs")
-            blobs = () if blob_array is None else blob_array
             try:
                 response = self._start_query_response(
-                    query_str, blobs, release)
+                    query_str, blob_array, release)
             except QueryTimeoutError:
                 raise
             except OSError as error:
@@ -604,8 +603,9 @@ class Connector(object):
 
         Args:
             q (list | str): Command array or its JSON representation.
-            blobs (InputBlobs, optional): Ordered input bytes. Protocol v4 also
-                accepts UploadError and PartialUpload from aperturedb.types.
+            blobs (InputBlobs, optional): Sequence of bytes, bytearray or
+                memoryview objects, one per input. Protocol v4 also accepts
+                UploadError and PartialUpload from aperturedb.types.
             timeout (float, optional): Seconds until the whole response must be
                 received, including the time spent processing it inside the
                 ``with`` block. Defaults to the connector's ``query_timeout``;
@@ -690,8 +690,9 @@ class Connector(object):
 
         Args:
             q (json): native query to be sent
-            blobs (InputBlobs, optional): Ordered input bytes. Protocol v4 also
-                accepts UploadError and PartialUpload from aperturedb.types.
+            blobs (InputBlobs, optional): Sequence of bytes, bytearray or
+                memoryview objects, one per input. Protocol v4 also accepts
+                UploadError and PartialUpload from aperturedb.types.
             timeout (float, optional): Seconds the whole query may take. Defaults
                 to the connector's ``query_timeout``; 0 removes the limit.
 

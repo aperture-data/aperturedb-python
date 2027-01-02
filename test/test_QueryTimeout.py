@@ -9,9 +9,11 @@ import subprocess
 import threading
 import time
 from http.client import parse_headers
+from types import SimpleNamespace
 
 import pytest
 
+from aperturedb import _query_wire
 from aperturedb._query_wire import ProtocolError
 from aperturedb.Configuration import Configuration
 from aperturedb.Connector import Connector
@@ -23,23 +25,28 @@ RESULT = [{"GetStatus": {"status": 0}}]
 LIMIT = 0.5
 
 
+def blob_records(blobs):
+    return b"".join(struct.pack("!q", len(b)) + b + struct.pack("!Q", len(b))
+                    for b in blobs)
+
+
 def native_reply(blobs=(), result=RESULT):
     header = json.dumps(
         {"version": 4, "status": 200, "outcome": "completed"}).encode()
     array = json.dumps(result).encode()
-    records = b"".join(struct.pack("!q", len(b)) + b + struct.pack("!Q", len(b))
-                       for b in blobs)
-    return struct.pack("!III", len(header), len(array), len(blobs)) + header + array + records
+    prefix = struct.pack("!III", len(header), len(array), len(blobs))
+    return prefix + header + array + blob_records(blobs)
 
 
-def http_reply():
+def http_reply(blobs=()):
     array = json.dumps(RESULT).encode()
+    body = array + blob_records(blobs)
     return (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
             b"ApertureDB-Version: 4\r\nApertureDB-Outcome: completed\r\n"
-            b"ApertureDB-Blob-Count: 0\r\n"
+            + f"ApertureDB-Blob-Count: {len(blobs)}\r\n".encode()
             + f"ApertureDB-Array-Size: {len(array)}\r\n".encode()
-            + f"Content-Length: {len(array)}\r\n\r\n".encode()
-            + array)
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body)
 
 
 @pytest.fixture
@@ -186,6 +193,42 @@ def test_slow_response_cannot_extend_the_limit(serve, connect):
     client = connect(Connector, serve(trickle(native_reply())))
     assert_times_out(lambda: client.query(QUERY, timeout=LIMIT),
                      match=r"\([1-9]\d* bytes received\)")
+
+
+@pytest.mark.parametrize("cls,reply", [(Connector, native_reply), (ConnectorRest, http_reply)])
+@pytest.mark.parametrize("stream,blobs", [(False, ()), (True, ()), (True, (b"x",))])
+def test_json_processing_counts_toward_the_limit(serve, connect, monkeypatch, cls, reply, stream, blobs):
+    def send_response(peer, stop):
+        read_request(peer)
+        peer.sendall(reply(blobs))
+
+    client = connect(cls, serve(send_response, answer(reply())))
+    # Advance the wire clock during JSON validation, after receipt of the
+    # metadata. This exercises the deadline independently of machine speed.
+    now = 0
+    validate = _query_wire._validate_array
+
+    def slow_validation(array):
+        nonlocal now
+        now += LIMIT
+        return validate(array)
+
+    monkeypatch.setattr(_query_wire, "time",
+                        SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(_query_wire, "_validate_array", slow_validation)
+    with pytest.raises(QueryTimeoutError, match=r"\([1-9]\d* bytes received\)"):
+        if stream:
+            with client.query_stream(QUERY, timeout=LIMIT):
+                pytest.fail("Late metadata was exposed to the caller")
+        else:
+            client.query(QUERY, timeout=LIMIT)
+    assert not client.connected
+    assert not client.last_query_ok()
+    if cls is ConnectorRest:
+        assert client.http_session is None
+    else:
+        assert client.conn is None
+    assert client.query(QUERY, timeout=5)[0] == RESULT
 
 
 @pytest.mark.parametrize("cls,reply", [(Connector, native_reply()), (ConnectorRest, http_reply())],

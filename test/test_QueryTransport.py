@@ -440,15 +440,17 @@ class QueryTransportTests(unittest.TestCase):
                                 blob.read()
 
     def test_explicit_uploads_use_signed_lengths_and_exact_byte_counts(self):
-        uploads = [bytearray(b'a'), UploadError("Échec 😃"),
-                   PartialUpload(b'p', 4), PartialUpload(b'', 2), memoryview(b'')]
+        uploads = (bytearray(b'a'), UploadError("Échec 😃"),
+                   PartialUpload(b'p', 4), PartialUpload(b'', 2),
+                   memoryview(b''), memoryview(b'abc')[::2])
         error = '{"status":-1,"info":"Échec 😃"}'.encode()
         expected = (b'[]' + struct.pack('!q1sQ', 1, b'a', 1)
                     + struct.pack('!q', -len(error)) + error +
                     struct.pack('!Q', len(error))
                     + struct.pack('!q4sQ', 4, b'p', 1) +
                     struct.pack('!q2sQ', 2, b'', 0)
-                    + struct.pack('!qQ', 0, 0))
+                    + struct.pack('!qQ', 0, 0)
+                    + struct.pack('!q2sQ', 2, b'ac', 2))
         header = b'{"version":4}'
         frame = struct.pack('!III', len(header), 2,
                             len(uploads)) + header + expected
@@ -539,6 +541,17 @@ class QueryTransportTests(unittest.TestCase):
                 sent = db.http_session.posts if isinstance(
                     db, ConnectorRest) else db.conn.sent
                 with self.assertRaises((ValueError, TypeError)):
+                    db.query([], uploads)
+                self.assertFalse(sent)
+
+    def test_invalid_blob_types_fail_before_writing(self):
+        for uploads in (b'Z', b'', bytearray(b'AB'), memoryview(b'abc'), '',
+                        {b'blob'}, iter([b'blob']), [3], [False], [b'ok', 8],
+                        [[65, 66]], [None], ['text']):
+            for db in (self.rest([]), self.connector(b'')):
+                sent = db.http_session.posts if isinstance(
+                    db, ConnectorRest) else db.conn.sent
+                with self.subTest(uploads=uploads, connector=type(db)), self.assertRaises(TypeError):
                     db.query([], uploads)
                 self.assertFalse(sent)
 

@@ -5,7 +5,7 @@ import math
 import struct
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Sequence
 from itertools import chain
 from threading import TIMEOUT_MAX
 
@@ -24,12 +24,6 @@ MAX_BLOBS = (1 << 24) - 1
 CHUNK_SIZE = 64 * 1024
 
 
-def blob_bytes(blob):
-    if isinstance(blob, Mapping):
-        raise TypeError("Use UploadError or PartialUpload for a failed upload")
-    return bytes(blob)
-
-
 def _upload_record(blob):
     """Return the signed wire length and the bytes actually available."""
     if isinstance(blob, UploadError):
@@ -42,7 +36,11 @@ def _upload_record(blob):
         return -len(data), data
     if isinstance(blob, PartialUpload):
         return blob.size, blob.data
-    data = blob_bytes(blob)
+    # bytes(integer) allocates that many zero bytes instead of encoding data.
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            "An input blob must be bytes, bytearray, memoryview, UploadError or PartialUpload")
+    data = bytes(blob)
     return len(data), data
 
 
@@ -95,6 +93,11 @@ class RequestBody:
         if not 2 <= self.size <= min(limit, 0xffffffff):
             raise ValueError(
                 "Invalid query size or configured message size limit exceeded")
+        if blobs is None:
+            return
+        if not isinstance(blobs, Sequence) or isinstance(
+                blobs, (str, bytes, bytearray, memoryview)):
+            raise TypeError("Provide an ordered sequence of input blobs")
         for blob in blobs:
             length, data = _upload_record(blob)
             self.size += BLOB_OVERHEAD + abs(length)
@@ -538,12 +541,23 @@ def _response_body(source, limit, release, header, array_size, count, *, check_e
     if count > MAX_BLOBS or array_size + BLOB_OVERHEAD * count > limit:
         raise ProtocolError("Invalid query response dimensions or size limit")
     result = QueryResponse(header, source.array(array_size, limit), release)
-    remaining = count
 
     def finish():
         if check_end is not None:
             check_end()
+        if source.deadline is not None:
+            source.deadline.remaining(source.received)
         result.finish()
+
+    if not count:
+        finish()
+        return result
+
+    # Decoding and validating metadata can exhaust the deadline before the
+    # caller gets a chance to read the first blob.
+    if source.deadline is not None:
+        source.deadline.remaining(source.received)
+    remaining = count
 
     def completed():
         nonlocal remaining
@@ -565,6 +579,4 @@ def _response_body(source, limit, release, header, array_size, count, *, check_e
         return ResponseBlob(result, size, source, completed)
 
     result._next_blob = next_blob
-    if not count:
-        finish()
     return result
